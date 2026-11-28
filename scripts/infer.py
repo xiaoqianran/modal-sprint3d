@@ -61,6 +61,14 @@ def parse_args(argv=None):
     ap.add_argument("--offline", action="store_true", help="do not contact the Hugging Face hub")
     ap.add_argument("--object-id", default=None, help="(--image) seeds the fine-shape noise (default: output stem)")
     ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--background-mode", choices=("auto", "preserve"), default="preserve")
+    ap.add_argument("--geometry-mode", choices=("object", "landscape"), default="object")
+    ap.add_argument("--geometry-diagnostics", action="store_true")
+    ap.add_argument("--geometry-mesh-route", choices=("auto", "reference", "clean"), default="auto")
+    ap.add_argument("--geometry-sparse-fill", choices=("none", "fill_holes", "closing"), default="none")
+    ap.add_argument("--model-quality", choices=("student", "structure_teacher", "shape_teacher", "teacher"), default="student")
+    ap.add_argument("--geometry-face-budget", type=int, choices=(1000000, 2000000), default=1000000)
+    ap.add_argument("--geometry-remesh-band", type=int, choices=(1, 2), default=1)
     ap.add_argument("--warmup", type=int, default=1, help="untimed requests on the first input before the timed ones")
     ap.add_argument("--runs", type=int, default=1, help="(--image) timed requests (the last GLB is kept)")
     ap.add_argument("--disable", action="append", default=[], metavar="LEVER",
@@ -94,7 +102,7 @@ def main(argv=None) -> int:
     from sprint3d.pipeline import configure_process
 
     configure_process(threads=args.threads, autotune_cache=args.autotune_cache, tf32_override=args.tf32 == "on")
-    from sprint3d.config import Config, Levers
+    from sprint3d.config import Config, GeometrySettings, Levers, quality_levers
     from sprint3d.pipeline import Sprint3D, camera_record
     from sprint3d.weights import WeightPaths
 
@@ -102,8 +110,12 @@ def main(argv=None) -> int:
     weights = WeightPaths.from_env(pixal3d_src=args.pixal3d_src, pixal3d=args.pixal3d, students=args.students,
                                    student_checkpoints=checkpoints, hf_home=args.hf_home, torch_home=args.torch_home,
                                    offline=True if args.offline else None)
-    config = Config(levers=Levers().with_disabled(args.disable),
-                    attention_fallback="fa2" if args.fa2 else None, threads=args.threads)
+    config = Config(levers=quality_levers(args.model_quality, Levers().with_disabled(args.disable)),
+                    attention_fallback="fa2" if args.fa2 else None, threads=args.threads,
+                    background_mode=args.background_mode,
+                    geometry=GeometrySettings(mode=args.geometry_mode, diagnostics=args.geometry_diagnostics,
+                                              face_budget=args.geometry_face_budget, remesh_band=args.geometry_remesh_band,
+                                              mesh_route=args.geometry_mesh_route, sparse_fill=args.geometry_sparse_fill))
     if args.image:
         output = Path(args.output)
         stem = args.object_id or output.stem

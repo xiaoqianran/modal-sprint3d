@@ -64,6 +64,52 @@ def configure_process(threads: int = 8, autotune_cache: Optional[str] = None, tf
         os.environ["FLEX_GEMM_AUTOTUNE_CACHE_PATH"] = str(autotune_cache)
 
 
+def full_frame_image(source, route):
+    """Keep the entire frame, aspect ratio and explicit alpha against black."""
+    from PIL import Image
+
+    rgba = source.convert("RGBA")
+    rgb = Image.new("RGB", rgba.size, (0, 0, 0))
+    rgb.paste(rgba, mask=rgba.getchannel("A"))
+    rgb.thumbnail((1024, 1024), Image.Resampling.LANCZOS)
+    side = max(2, int(max(rgb.size) * 1.1))
+    image = Image.new("RGB", (side, side), (0, 0, 0))
+    image.paste(rgb, ((side - rgb.width) // 2, (side - rgb.height) // 2))
+    image.info["sprint3d_preprocess"] = route
+    return image
+
+
+def preprocess_image(pipe, source, background_mode="auto"):
+    """Use upstream preprocessing; recover an empty inferred mask for opaque scenes.
+
+    Explicit transparency remains authoritative. Other upstream errors propagate.
+    """
+    from .config import validate_background_mode
+
+    if validate_background_mode(background_mode) == "preserve":
+        return full_frame_image(source, "preserve_full_frame")
+    try:
+        return pipe.preprocess_image(source)
+    except ValueError as exc:
+        if str(exc) != "zero-size array to reduction operation minimum which has no identity":
+            raise
+        frame = exc.__traceback__
+        empty_bbox = False
+        while frame is not None:
+            if frame.tb_frame.f_code.co_name == "preprocess_image":
+                bbox = frame.tb_frame.f_locals.get("bbox")
+                if getattr(bbox, "size", None) == 0:
+                    empty_bbox = True
+                    break
+            frame = frame.tb_next
+        if not empty_bbox:
+            raise
+        if ("A" in source.getbands() or "transparency" in source.info) and source.convert("RGBA").getchannel("A").getextrema() != (255, 255):
+            raise ValueError("explicit alpha mask has no valid foreground") from exc
+        print("PREPROCESS_FALLBACK empty_mask_full_frame", flush=True)
+        return full_frame_image(source, "empty_mask_full_frame")
+
+
 class Sprint3D:
     def __init__(self, config: Config, weights: WeightPaths):
         self.config = config
@@ -295,10 +341,20 @@ class Sprint3D:
                 image, camera = self._prepare_image(image_path, object_id, work_dir, timer)
                 stats["camera"] = {k: float(v) for k, v in camera.items()}
                 stats["prepared_size"] = [int(v) for v in image.size]
+                stats["preprocess_route"] = image.info.get("sprint3d_preprocess", "upstream")
+                stats["background_mode"] = self.config.background_mode
                 shape_slat, resolution = self._shape(image, camera, object_id, seed, cond, timer, executor, stats)
                 output = self._decode(image, camera, shape_slat, resolution, seed, cond, timer, executor, prewarm, stats)
+                if self.config.geometry.audit:
+                    from .mesh.topology import topology_metrics
+                    stats["topology"]["before_export"] = timer.timed("topology_output_s", lambda:
+                        topology_metrics(output.vertices, output.faces, weld=True))
                 timer.timed("export_s", lambda: export_glb(output, output_path, lean=lv.lean_glb_writer,
                                                              prewarm=prewarm, stats=stats.setdefault("export", {})))
+                if self.config.geometry.audit:
+                    from .mesh.topology import glb_topology
+                    stats["topology"]["glb"] = timer.timed("topology_export_s", lambda:
+                        glb_topology(output_path))
                 timer.record("e2e_s", time.perf_counter() - request_started)
         finally:
             executor.join()
@@ -316,7 +372,8 @@ class Sprint3D:
         prepared_path = prepared_dir / f"{object_id}.png"
 
         def preprocess():
-            image = self.pipe.preprocess_image(Image.open(image_path))
+            with Image.open(image_path) as source:
+                image = preprocess_image(self.pipe, source, self.config.background_mode)
             image.save(prepared_path)
             return image
 
@@ -361,6 +418,11 @@ class Sprint3D:
                                 lambda: st.decode_support(pipe.models["sparse_structure_decoder"], dense, device))
         if int(ss_coords.shape[0]) == 0:
             raise RuntimeError("the sparse structure is empty")
+        if self.config.geometry.sparse_fill != "none":
+            from .stages.sparse_repair import repair_support
+            ss_coords, repair = timer.timed("ss_repair_s", lambda:
+                repair_support(ss_coords, st.SUPPORT_RESOLUTION, self.config.geometry.sparse_fill))
+            structure_stats["repair"] = repair
         stats["ss_tokens"] = int(ss_coords.shape[0])
         stats["structure"] = structure_stats
         del cond_ss, dense, ss_initial
@@ -386,8 +448,11 @@ class Sprint3D:
 
         # fine support
         def fine_support():
-            upsampled = pipe.models["shape_slat_decoder"].upsample(lr_slat, upsample_times=4)
-            return sh.select_fine_support(upsampled, s.hr_requested_resolution, s.hr_max_tokens)
+            upsampled = timer.timed("hr_decoder_upsample_s", lambda:
+                pipe.models["shape_slat_decoder"].upsample(lr_slat, upsample_times=4))
+            stats["hr_raw_tokens"] = int(getattr(upsampled, "coords", upsampled).shape[0])
+            return timer.timed("hr_select_support_s", lambda:
+                sh.select_fine_support(upsampled, s.hr_requested_resolution, s.hr_max_tokens))
 
         hr_coords, meta = timer.timed("hr_upsample_support_s", fine_support)
         hr_coords = hr_coords.to(device=device, dtype=torch.int32)
@@ -466,14 +531,20 @@ class Sprint3D:
         lv, s = self.levers, self.config.sampling
         pipe = self.pipe
         export = self.config.export
+        geometry = self.config.geometry
         divisor = remesh_divisor(int(shape_slat.coords.shape[0]), resolution, s.remesh_density_threshold,
-                                 adaptive=lv.adaptive_remesh)
-        stats["remesh_divisor"] = divisor
+                                 adaptive=lv.adaptive_remesh and geometry.mode != "landscape")
+        stats["remesh_divisor"] = None if geometry.mesh_route == "clean" else divisor
+        if geometry != type(geometry)():
+            stats["geometry"] = geometry.as_dict()
+        if geometry.mesh_route == "reference":
+            return self._decode_upstream(image, camera, shape_slat, resolution, seed, cond,
+                                         timer, executor, stats)
         prep_timings: Dict[str, Any] = {}
         mesh_mod = mesh_module(lv.fast_gpu_simplify)
         tiled = not lv.gpu_chart_segmentation
         bvh_cls = tiled_path.bvh_class(lv) if tiled else bvh_class(lv.gpu_bvh_build)
-        stats["mesh_path"] = "tiled" if tiled else "gpu_atlas"
+        stats["mesh_path"] = ("tiled" if tiled else "gpu_atlas") + ("_clean" if geometry.mesh_route == "clean" else "")
         stats["mesh_schedule"] = "worker_thread" if lv.mesh_prep_worker_thread else "uv_overlap"
 
         launch_cfg = bake.fixed_bake_launch_config() if lv.fixed_bake_launch_config else contextlib.nullcontext()
@@ -484,6 +555,10 @@ class Sprint3D:
             if len(meshes) != 1:
                 raise RuntimeError(f"expected one decoded mesh, got {len(meshes)}")
             source_mesh = meshes[0]
+            if geometry.audit:
+                from .mesh.topology import intermediate_topology
+                prep_timings["topology"] = {"decoded": timer.timed("topology_decode_s", lambda:
+                    intermediate_topology(source_mesh.vertices, source_mesh.faces))}
             timer.timed("shape_fill_holes_s", source_mesh.fill_holes)
             stats["source_vertices"] = int(source_mesh.vertices.shape[0])
             stats["source_faces"] = int(source_mesh.faces.shape[0])
@@ -493,7 +568,8 @@ class Sprint3D:
                 return bake.geometry_gpu_phase(
                     source_mesh.vertices, source_mesh.faces, resolution, export.decimation_target, export.texture_size,
                     mesh_module=mesh_mod, bvh_cls=bvh_cls, remesh_divisor=divisor, fast_simplify=lv.fast_gpu_simplify,
-                    gpu_charts=lv.gpu_chart_segmentation, timings=prep_timings)
+                    gpu_charts=lv.gpu_chart_segmentation, timings=prep_timings,
+                    **({"geometry": geometry} if geometry.audit or geometry.mode == "landscape" else {}))
 
             if tiled:
                 def uv_phase(ctx):
@@ -545,13 +621,77 @@ class Sprint3D:
             output, bake_timings = timer.timed("glb_bake_finalize_s", lambda: bake.bake_and_finalize(
                 geom, attr_volume=voxel.feats, coords=voxel.coords[:, 1:], attr_layout=pipe.pbr_attr_layout,
                 on_texture=on_texture))
+            # Like the upstream non-remesh route, retain visibility of open
+            # surfaces from both sides. This is not a topology repair.
+            if geometry.mesh_route == "clean":
+                output.visual.material.doubleSided = True
             timer.record("to_glb_s", time.perf_counter() - span_started)
             stats["output_vertices"] = int(len(output.vertices))
             stats["output_faces"] = int(len(output.faces))
+            if geometry.audit:
+                stats["topology"] = prep_timings.pop("topology")
             stats["mesh_timings"] = prep_timings
             stats["bake_timings"] = bake_timings
             del meshes, subs, tex_voxels, tex_slat, source_mesh, gpu_ctx, uv, geom
             executor.empty_cache()
+        return output
+
+
+    def _decode_upstream(self, image, camera, shape_slat, resolution, seed, cond, timer, executor, stats):
+        """Use the installed official TRELLIS/Pixal3D postprocessor unchanged.
+
+        Same generated geometry/texture latent as the optimized path; only
+        mesh extraction/UV/baking changes. o_voxel handles its own orientation
+        conversion; export_glb applies the same product transform as Pixal3D.
+        """
+        import torch
+        import o_voxel.postprocess
+        from .stages.shape import fork_cuda_rng
+
+        pipe, s, geometry = self.pipe, self.config.sampling, self.config.geometry
+        export = self.config.export
+        meshes, subs = timer.timed("shape_decode_s", lambda: pipe.decode_shape_slat(shape_slat, resolution))
+        if len(meshes) != 1:
+            raise RuntimeError(f"expected one decoded mesh, got {len(meshes)}")
+        source = meshes[0]
+        if geometry.audit:
+            from .mesh.topology import intermediate_topology
+            stats["topology"] = {"decoded": timer.timed("topology_decode_s", lambda:
+                intermediate_topology(source.vertices, source.faces))}
+        timer.timed("shape_fill_holes_s", source.fill_holes)
+        stats["source_vertices"] = int(source.vertices.shape[0])
+        stats["source_faces"] = int(source.faces.shape[0])
+        stats["mesh_path"] = "o_voxel_" + geometry.mesh_route
+        stats["mesh_schedule"] = "serial_reference"
+        started = time.perf_counter()
+        cond_tex = timer.timed("tex_condition_s", lambda: cond.sparse(
+            pipe.image_cond_model_tex_1024, [image], shape_slat.coords,
+            camera_angle_x=camera["camera_angle_x"], distance=camera["distance"],
+            mesh_scale=camera.get("mesh_scale", 1.0), grid_resolution_override=resolution // 16))
+
+        def tex_rollout():
+            with fork_cuda_rng(torch.device(pipe.device)):
+                torch.manual_seed(s.texture_seed_base + seed)
+                return self._sample_texture(cond_tex, shape_slat)
+
+        tex_slat = timer.timed("tex_rollout_s", tex_rollout)
+        if self._keep is not None:
+            self._keep.setdefault("digests", {})["texture_latent"] = tex_slat.feats
+        del cond_tex
+        executor.empty_cache()
+        voxel = timer.timed("tex_decode_s", lambda: pipe.decode_tex_slat(tex_slat, subs))[0]
+        output = timer.timed("upstream_postprocess_s", lambda: o_voxel.postprocess.to_glb(
+            vertices=source.vertices, faces=source.faces, attr_volume=voxel.feats,
+            coords=voxel.coords[:, 1:], attr_layout=pipe.pbr_attr_layout,
+            grid_size=resolution, aabb=[[-0.5, -0.5, -0.5], [0.5, 0.5, 0.5]],
+            decimation_target=export.decimation_target, texture_size=export.texture_size,
+            remesh=geometry.mesh_route == "reference", remesh_band=geometry.remesh_band,
+            remesh_project=0, verbose=False, use_tqdm=False))
+        timer.record("to_glb_s", time.perf_counter() - started)
+        stats["output_vertices"] = int(len(output.vertices))
+        stats["output_faces"] = int(len(output.faces))
+        stats["mesh_timings"] = {"upstream_postprocess_s": timer.times["upstream_postprocess_s"]}
+        stats["bake_timings"] = {}
         return output
 
 

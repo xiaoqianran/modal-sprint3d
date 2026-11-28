@@ -8,13 +8,14 @@ schedule, not instrumentation added on top of it).
 Stage keys (seconds, in execution order):
 
   preprocess_s, camera_s,
-  ss_condition_s, ss_initial_noise_s, ss_rollout_s, ss_decode_support_s,
+  ss_condition_s, ss_initial_noise_s, ss_rollout_s, ss_decode_support_s, ss_repair_s (optional),
   lr_condition_s, lr_initial_noise_s, lr_rollout_s,
-  hr_upsample_support_s, hr_condition_s, hr_initial_noise_s, hr_rollout_s,
-  shape_decode_s, shape_fill_holes_s,
+  hr_upsample_support_s (includes hr_decoder_upsample_s and hr_select_support_s),
+  hr_condition_s, hr_initial_noise_s, hr_rollout_s,
+  shape_decode_s, topology_decode_s (optional), shape_fill_holes_s,
   tex_condition_s, tex_rollout_s, tex_decode_s       (overlapped with the mesh worker)
   glb_finish_s, glb_bake_finalize_s, to_glb_s         (to_glb_s spans mesh + texture + bake)
-  export_s, e2e_s
+  topology_output_s (optional), export_s, topology_export_s (optional), e2e_s
 
 ``critical_path_keys`` lists the keys whose sum accounts for the end-to-end
 time (the texture keys are inside ``to_glb_s`` when the mesh worker runs).
@@ -26,11 +27,11 @@ from typing import Any, Callable, Dict, List
 
 CRITICAL_PATH_KEYS = (
     "preprocess_s", "camera_s",
-    "ss_condition_s", "ss_initial_noise_s", "ss_rollout_s", "ss_decode_support_s",
+    "ss_condition_s", "ss_initial_noise_s", "ss_rollout_s", "ss_decode_support_s", "ss_repair_s",
     "lr_condition_s", "lr_initial_noise_s", "lr_rollout_s",
     "hr_upsample_support_s", "hr_condition_s", "hr_initial_noise_s", "hr_rollout_s",
-    "shape_decode_s", "shape_fill_holes_s",
-    "to_glb_s", "export_s",
+    "shape_decode_s", "topology_decode_s", "shape_fill_holes_s",
+    "to_glb_s", "topology_output_s", "export_s", "topology_export_s",
 )
 
 

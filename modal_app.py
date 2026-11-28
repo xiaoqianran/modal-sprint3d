@@ -41,6 +41,9 @@ GPU_LOAD_MODES = ("gpu", "gpu_stream")
 DEFAULT_MODE = os.environ.get("SPRINT3D_DEFAULT_MODE", "gpu")
 if DEFAULT_MODE not in ("fast", *GPU_LOAD_MODES):
     raise ValueError("invalid production default mode")
+DEFAULT_AUTOTUNE_POLICY = os.environ.get("SPRINT3D_AUTOTUNE_POLICY", "one")
+if DEFAULT_AUTOTUNE_POLICY not in ("full", "one"):
+    raise ValueError("invalid production autotune policy")
 
 
 @dataclass(frozen=True)
@@ -62,8 +65,14 @@ class RuntimeConfig:
     stream_overlap: bool = False
     gpu_texture_pack: bool = False
     stream_direct: bool = False
+    autotune_policy: str = DEFAULT_AUTOTUNE_POLICY
+    model_quality: str = "student"
 
     def __post_init__(self):
+        if self.model_quality not in ("student", "structure_teacher", "shape_teacher", "teacher"):
+            raise ValueError("unknown model_quality")
+        if self.autotune_policy not in ("full", "one"):
+            raise ValueError("autotune_policy must be full or one")
         if self.mode not in ("fast", *GPU_LOAD_MODES):
             raise ValueError(f"unknown load mode: {self.mode}")
         if (self.cpu, self.memory_mib) not in ((4, 16384), (2, 8192)):
@@ -112,6 +121,9 @@ KERNEL_CACHE_SEED = {'key': '4d47fc6c92c29fb60b8e96cc252b136ff488c5e245605ae0da0
 CACHE_NAMES = ("sprint3d-triton", "sprint3d-cuda", "flexgemm-autotune.json")
 
 APP_NAME = os.environ.get("SPRINT3D_APP_NAME", "modal-sprint3d")
+TRIAL_MAX_CONTAINERS = int(os.environ.get("SPRINT3D_TRIAL_MAX_CONTAINERS", "1")) if APP_NAME.startswith("modal-sprint3d-trial-") else 1
+if not 1 <= TRIAL_MAX_CONTAINERS <= 4:
+    raise ValueError("trial max containers must be in 1..4")
 app = modal.App(APP_NAME)
 HF_BUCKET = os.environ.get("SPRINT3D_HF_BUCKET", DEFAULT_BUCKET)
 # A separate, ephemeral app avoids hydrating the expensive GPU image for downloads.
@@ -304,7 +316,13 @@ def selected_kernel_seed() -> dict:
     if (not modal.is_local() or native_directory or not published_urls()
             or os.environ.get("SPRINT3D_DISABLE_KERNEL_CACHE") == "1" or not KERNEL_CACHE_SEED):
         return {}
-    if KERNEL_CACHE_SEED.get("key") != kernel_cache_key():
+    key = kernel_cache_key()
+    trial_sha = os.environ.get("SPRINT3D_TRIAL_KERNEL_SEED_SHA", "")
+    if trial_sha:
+        if not APP_NAME.startswith("modal-sprint3d-trial-") or not re.fullmatch(r"[a-f0-9]{64}", trial_sha):
+            raise ValueError("invalid trial kernel seed override")
+        return {"key": key, "sha256": trial_sha}
+    if KERNEL_CACHE_SEED.get("key") != key:
         return {}
     return KERNEL_CACHE_SEED
 
@@ -334,6 +352,10 @@ image = (image
         "TRANSFORMERS_OFFLINE": "1",
         "SPRINT3D_KERNEL_CACHE_SEED": json.dumps(selected_kernel_seed(), sort_keys=True),
     })
+)
+# Reuse this exact dependency image for isolated cloud acceptance tests.
+runtime_image = image
+image = (runtime_image
     # Only these cheap runtime mounts change during ordinary inference-code edits.
     .add_local_dir(ROOT / "src/sprint3d", f"{REMOTE}/src/sprint3d", ignore=["**/__pycache__", "**/*.pyc"])
     .add_local_file(ROOT / "weights/sources.json", f"{REMOTE}/weights/sources.json")
@@ -1524,7 +1546,8 @@ def prepare_rgb_in_memory(model, image_path, object_id, work_dir, timer):
 
     def preprocess():
         with Image.open(image_path) as source:
-            return model.pipe.preprocess_image(source)
+            from sprint3d.pipeline import preprocess_image
+            return preprocess_image(model.pipe, source, model.config.background_mode)
 
     image = timer.timed("preprocess_s", preprocess)
 
@@ -1852,8 +1875,9 @@ def acceptance_delivery_probe(run_id: str, action: str) -> dict:
 # 3. The model stays resident. The whole request runs inside one GPU container.
 @app.cls(
     image=image, gpu=GPU, cpu=CPU, memory=16384, timeout=1800, startup_timeout=1800,
-    min_containers=0, max_containers=1, scaledown_window=60, block_network=True,
-    secrets=[modal.Secret.from_dict({"SPRINT3D_APP_NAME": APP_NAME, "SPRINT3D_HF_BUCKET": HF_BUCKET})],
+    min_containers=0, max_containers=TRIAL_MAX_CONTAINERS, scaledown_window=60, block_network=True,
+    secrets=[modal.Secret.from_dict({"SPRINT3D_APP_NAME": APP_NAME, "SPRINT3D_HF_BUCKET": HF_BUCKET,
+                                   "SPRINT3D_EXPECTED_KERNEL_KEY": kernel_cache_key() if modal.is_local() else ""})],
     enable_memory_snapshot=True, experimental_options={"enable_gpu_snapshot": True},
     volumes={"/data": model_store.with_mount_options(sub_path=SUBPATH, read_only=True),
              "/artifacts": artifacts},
@@ -1875,6 +1899,8 @@ class Sprint3DModel:
     stream_overlap: bool = modal.parameter(default=False)
     gpu_texture_pack: bool = modal.parameter(default=False)
     stream_direct: bool = modal.parameter(default=False)
+    autotune_policy: str = modal.parameter(default=DEFAULT_AUTOTUNE_POLICY)
+    model_quality: str = modal.parameter(default="student")
 
     @modal.enter(snap=True)
     def load(self):
@@ -1888,7 +1914,7 @@ class Sprint3DModel:
         if not weights_ready(Path("/data")):
             raise RuntimeError("weights not prepared or incomplete; run prepare_weights first")
         from sprint3d.pipeline import configure_process
-        from sprint3d.config import Config
+        from sprint3d.config import Config, quality_levers
         from sprint3d.weights import WeightPaths
 
         configure_process(threads=self.runtime.cpu, autotune_cache="/tmp/flexgemm-autotune.json")
@@ -1897,7 +1923,8 @@ class Sprint3DModel:
         if torch.cuda.get_device_capability() != (12, 0):
             raise RuntimeError(f"expected SM120, got {torch.cuda.get_device_capability()}")
         self.model, self.load_profile = load_profiled_model(
-            Config(threads=self.runtime.cpu, attention_fallback="fa2"), WeightPaths.from_env(offline=True),
+            Config(threads=self.runtime.cpu, attention_fallback="fa2",
+                   levers=quality_levers(self.runtime.model_quality)), WeightPaths.from_env(offline=True),
             self.runtime,
         )
         self.load_s = time.perf_counter() - started
@@ -1924,11 +1951,16 @@ class Sprint3DModel:
         print("SNAP_CAPTURE_READY", self.capture_id, "load_s", self.load_s,
               "warmup_s", self.snapshot_warmup_s, "capture_init_s", self.enter_s, flush=True)
 
-    def _run_pipeline(self, image_path, output_path, object_id, seed, work_dir, dump_dir=None, warmup=False):
+    def _run_pipeline(self, image_path, output_path, object_id, seed, work_dir, dump_dir=None, warmup=False, background_mode="auto", geometry=None):
         from contextlib import ExitStack
         from unittest.mock import patch
+        from sprint3d.config import GeometrySettings
+        from sprint3d.runtime.autotune import flexgemm_policy
 
         with ExitStack() as stack:
+            tuning = stack.enter_context(flexgemm_policy(self.runtime.autotune_policy))
+            stack.enter_context(patch.object(self.model, "config", self.model.config.replace(
+                background_mode=background_mode, geometry=geometry or GeometrySettings())))
             if self.load_profile.get("naf_shared"):
                 from sprint3d.stages.conditioning import SharedConditioning
                 stack.enter_context(patch.object(SharedConditioning, "__enter__", enter_shared_naf))
@@ -1941,9 +1973,14 @@ class Sprint3DModel:
                                           dump_dir=dump_dir,
                                           retain_cache=self.runtime.retain_allocator and not warmup and not self.runtime.audit)
                 result["stats"]["mesh_runtime"] = mesh_stats
-                return result
-            return self.model.run(image_path, output_path, object_id=object_id, seed=seed,
-                                  work_dir=work_dir, dump_dir=dump_dir)
+            else:
+                result = self.model.run(image_path, output_path, object_id=object_id, seed=seed,
+                                        work_dir=work_dir, dump_dir=dump_dir)
+            result["stats"]["model_quality"] = self.runtime.model_quality
+            result["stats"]["autotune"] = dict(tuning)
+            if tuning["triton_misses"] or tuning["python_misses"]:
+                print("FLEXGEMM_TUNING " + json.dumps(tuning), flush=True)
+            return result
 
     @modal.enter(snap=False)
     def after_restore(self):
@@ -1957,6 +1994,46 @@ class Sprint3DModel:
         print("SNAP_POST_ENTER", self.capture_id, self.instance_id, flush=True)
 
     @modal.method()
+    def export_trial_kernel_seed(self, key: str):
+        """Explicit offline trial only: capture immutable local kernel caches."""
+        import tarfile
+        import torch
+
+        if not APP_NAME.startswith("modal-sprint3d-trial-"):
+            raise ValueError("kernel seed export is trial-only")
+        if not re.fullmatch(r"[a-f0-9]{64}", key) or key != os.environ.get("SPRINT3D_EXPECTED_KERNEL_KEY"):
+            raise ValueError("invalid kernel cache key")
+        torch.cuda.synchronize()
+        with TemporaryDirectory() as temp:
+            archive = Path(temp) / "seed.tar.gz"
+            with tarfile.open(archive, "w:gz", compresslevel=3) as f:
+                for name in CACHE_NAMES:
+                    path = Path("/tmp") / name
+                    if not path.exists():
+                        raise RuntimeError(f"missing cache: {name}")
+                    f.add(path, arcname=name)
+            digest = sha256_file(archive)
+            unpack_kernel_seed(archive, Path(temp) / "verify", digest)
+            root = Path("/artifacts/kernel-cache") / key
+            root.mkdir(parents=True, exist_ok=True)
+            dest = root / f"{digest}.tar.gz"
+            temporary = root / f".{uuid.uuid4().hex}.tmp"
+            try:
+                if not dest.exists():
+                    shutil.copyfile(archive, temporary)
+                    if sha256_file(temporary) != digest:
+                        raise RuntimeError("kernel seed copy checksum mismatch")
+                    os.replace(temporary, dest)
+                elif sha256_file(dest) != digest:
+                    raise RuntimeError("existing kernel seed checksum mismatch")
+                artifacts.commit()
+            finally:
+                temporary.unlink(missing_ok=True)
+            return {"key": key, "sha256": digest, "size": archive.stat().st_size,
+                    "instance_id": self.instance_id, "capture_id": self.capture_id,
+                    "source_sha256": self.source_sha256}
+
+    @modal.method()
     def runtime_identity(self):
         return {"source_sha256": self.source_sha256,
                 "experiment": self.runtime.experiment(),
@@ -1966,10 +2043,14 @@ class Sprint3DModel:
 
     def _generate(self, image_bytes: bytes, job_id: str, seed: int, *,
                   reload_volume=True, defer_commit=False, smoke_sample=None,
-                  delivery="volume") -> dict:
+                  delivery="volume", background_mode="auto", geometry=None) -> dict:
         from PIL import Image
         from sprint3d.pipeline import camera_record
+        from sprint3d.config import GeometrySettings, validate_background_mode
         from io import BytesIO
+
+        validate_background_mode(background_mode)
+        geometry = GeometrySettings.from_mapping(geometry)
 
         request_started = time.perf_counter()
         self.request_index += 1
@@ -1986,6 +2067,15 @@ class Sprint3DModel:
 
         input_sha = hashlib.sha256(image_bytes).hexdigest()
         request = {"input_sha256": input_sha, "seed": seed, "release": RELEASE}
+        # Legacy auto receipts remain reusable; preserve has a distinct identity.
+        if background_mode != "auto":
+            request["background_mode"] = background_mode
+        # Geometry policy (including diagnostics) is part of the immutable
+        # job identity. Preserve legacy receipts for the default object path.
+        if geometry != GeometrySettings():
+            request["geometry"] = geometry.as_dict()
+        if self.runtime.model_quality != "student":
+            request["model_quality"] = self.runtime.model_quality
         validated = time.perf_counter()
         if reload_volume:
             artifacts.reload()
@@ -2037,10 +2127,11 @@ class Sprint3DModel:
             if dump_dir is not None:
                 with trace_parity_stages() as stage_trace:
                     result = self._run_pipeline(input_path, output, object_id=input_sha, seed=seed,
-                                                work_dir=root, dump_dir=dump_dir)
+                                                work_dir=root, dump_dir=dump_dir, background_mode=background_mode,
+                                                geometry=geometry)
             else:
                 result = self._run_pipeline(input_path, output, object_id=input_sha, seed=seed,
-                                            work_dir=root)
+                                            work_dir=root, background_mode=background_mode, geometry=geometry)
             pipeline_done = time.perf_counter()
             output_size, output_sha = inspect_glb(output)
             hash_done = time.perf_counter()
@@ -2104,8 +2195,11 @@ class Sprint3DModel:
 
     @modal.method()
     def generate(self, image_bytes: bytes, job_id: str, seed: int = 0,
-                 delivery: str = "huggingface") -> dict:
-        return delivery_service.compact_result(self._generate(image_bytes, job_id, seed, delivery=delivery))
+                 delivery: str = "huggingface", background_mode: str = "preserve",
+                 geometry: dict | None = None) -> dict:
+        return delivery_service.compact_result(self._generate(
+            image_bytes, job_id, seed, delivery=delivery, background_mode=background_mode,
+            geometry=geometry))
 
     def _samples(self):
         from PIL import Image
@@ -2399,7 +2493,29 @@ def delivery_status(job_id: str, output: str = "outputs", download: bool = False
 @app.local_entrypoint()
 def main(image_path: str = "", output: str = "outputs", seed: int = 0, count: int = 1,
          same: int = 0, varied: int = 0, download_workers: int = 4, deployed: bool = False, mode: str = "",
-         delivery: str = "", download: bool = False, job_id: str = "", retry_delivery: bool = False):
+         delivery: str = "", download: bool = False, job_id: str = "", retry_delivery: bool = False,
+         background_mode: str = "preserve", geometry_mode: str = "object", geometry_diagnostics: bool = False,
+         geometry_face_budget: int = 1000000, geometry_remesh_band: int = 1,
+         geometry_mesh_route: str = "auto", geometry_sparse_fill: str = "none", model_quality: str = "student"):
+    if background_mode not in ("auto", "preserve"):
+        raise ValueError("background_mode must be auto or preserve")
+    geometry = {"mode": geometry_mode, "diagnostics": geometry_diagnostics,
+                "face_budget": geometry_face_budget, "remesh_band": geometry_remesh_band,
+                "mesh_route": geometry_mesh_route, "sparse_fill": geometry_sparse_fill}
+    if geometry_mode not in ("object", "landscape"):
+        raise ValueError("geometry_mode must be object or landscape")
+    if geometry_face_budget not in (1000000, 2000000) or geometry_remesh_band not in (1, 2):
+        raise ValueError("invalid geometry face budget or remesh band")
+    if geometry_mesh_route not in ("auto", "reference", "clean") or geometry_sparse_fill not in ("none", "fill_holes", "closing"):
+        raise ValueError("invalid mesh route or sparse fill")
+    if geometry_mode == "object" and (geometry_face_budget != 1000000 or geometry_remesh_band != 1
+                                      or geometry_mesh_route != "auto" or geometry_sparse_fill != "none"):
+        raise ValueError("custom geometry processing requires landscape mode")
+    if geometry_mesh_route == "clean" and geometry_remesh_band != 1:
+        raise ValueError("remesh_band is irrelevant for clean route")
+    custom_geometry = geometry_mode != "object" or geometry_diagnostics
+    if (custom_geometry or model_quality != "student") and not image_path:
+        raise ValueError("custom geometry or model quality requires --image-path")
     if job_id:
         if image_path or same or varied or count != 1:
             raise ValueError("job status cannot be combined with generation")
@@ -2418,7 +2534,8 @@ def main(image_path: str = "", output: str = "outputs", seed: int = 0, count: in
     # A transient modal run cannot guarantee recovery after the client exits.
     use_deployed = deployed or delivery == "huggingface"
     model_class = modal.Cls.from_name(APP_NAME, "Sprint3DModel") if use_deployed else Sprint3DModel
-    model = bind_runtime(model_class, RuntimeConfig(mode=mode)) if mode else model_class()
+    model = (bind_runtime(model_class, RuntimeConfig(mode=mode or DEFAULT_MODE, model_quality=model_quality))
+             if mode or model_quality != "student" else model_class())
     submitted = time.perf_counter()
     if same:
         if image_path or count != 1:
@@ -2449,7 +2566,9 @@ def main(image_path: str = "", output: str = "outputs", seed: int = 0, count: in
     ids = [uuid.uuid4().hex for _ in range(count)]
     if image_path:
         data = Path(image_path).read_bytes()
-        calls = [model.generate.spawn(data, job_id, seed, delivery) for job_id in ids]
+        calls = [model.generate.spawn(data, job_id, seed, delivery, background_mode, geometry)
+                 if custom_geometry else model.generate.spawn(data, job_id, seed, delivery, background_mode)
+                 for job_id in ids]
     else:
         calls = [model.smoke.spawn(job_id, seed, delivery) for job_id in ids]
     pending = []

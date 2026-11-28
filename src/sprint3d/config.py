@@ -24,6 +24,55 @@ EXPORT = ExportSettings(decimation_target=1_000_000, texture_size=4096)
 
 
 @dataclass(frozen=True)
+class GeometrySettings:
+    """Independent geometry choices; defaults preserve the fast object path."""
+
+    mode: str = "object"
+    diagnostics: bool = False
+    face_budget: int = EXPORT.decimation_target
+    remesh_band: int = 1
+    mesh_route: str = "auto"  # auto/clean: accelerated Sprint3D; reference: upstream o_voxel
+    sparse_fill: str = "none"  # optional coarse occupancy repair, not mesh welding
+
+    def __post_init__(self):
+        if self.mode not in ("object", "landscape"):
+            raise ValueError("geometry mode must be object or landscape")
+        if type(self.diagnostics) is not bool:
+            raise ValueError("geometry diagnostics must be boolean")
+        if type(self.face_budget) is not int or self.face_budget not in (1_000_000, 2_000_000):
+            raise ValueError("geometry face_budget must be 1000000 or 2000000")
+        if type(self.remesh_band) is not int or self.remesh_band not in (1, 2):
+            raise ValueError("geometry remesh_band must be 1 or 2")
+        if self.mesh_route not in ("auto", "reference", "clean"):
+            raise ValueError("geometry mesh_route must be auto, reference or clean")
+        if self.sparse_fill not in ("none", "fill_holes", "closing"):
+            raise ValueError("geometry sparse_fill must be none, fill_holes or closing")
+        if self.mode == "object" and (self.face_budget != EXPORT.decimation_target or
+                self.remesh_band != 1 or self.mesh_route != "auto" or self.sparse_fill != "none"):
+            raise ValueError("custom geometry processing requires landscape mode")
+        if self.mesh_route == "clean" and self.remesh_band != 1:
+            raise ValueError("remesh_band is irrelevant for the clean route")
+
+    @property
+    def audit(self) -> bool:
+        return self.diagnostics
+
+    @classmethod
+    def from_mapping(cls, value=None) -> "GeometrySettings":
+        if value is None:
+            return cls()
+        if not isinstance(value, Mapping):
+            raise ValueError("geometry must be a mapping")
+        unknown = set(value) - {f.name for f in fields(cls)}
+        if unknown:
+            raise ValueError(f"unknown geometry settings: {sorted(unknown)}")
+        return cls(**value)
+
+    def as_dict(self) -> Dict[str, Any]:
+        return dataclasses.asdict(self)
+
+
+@dataclass(frozen=True)
 class Levers:
     """One boolean per lever (see :mod:`sprint3d.levers`); all on by default."""
 
@@ -81,6 +130,23 @@ class Levers:
 assert [f.name for f in fields(Levers)] == [lv.name for lv in LEVERS], "Levers fields must follow the lever table"
 
 
+# Teacher variants must be chosen BEFORE loading/folding any student adapters.
+MODEL_QUALITIES = ("student", "structure_teacher", "shape_teacher", "teacher")
+
+
+def quality_levers(quality: str, levers=None) -> Levers:
+    if quality not in MODEL_QUALITIES:
+        raise ValueError(f"unknown model_quality: {quality}")
+    disabled = {
+        "student": (),
+        "structure_teacher": ("structure_student",),
+        "shape_teacher": ("coarse_shape_student", "fine_shape_student", "fold_lora_fine_shape"),
+        "teacher": ("structure_student", "coarse_shape_student", "fine_shape_student",
+                    "fold_lora_fine_shape", "texture_student"),
+    }[quality]
+    return (levers if levers is not None else Levers()).with_disabled(disabled)
+
+
 @dataclass(frozen=True)
 class Sampling:
     """Seeds and sampler settings of the deployed configuration (all fixed)."""
@@ -130,12 +196,27 @@ class Config:
     use_structure_graph: bool = True        # static CUDA graph for the structure student (bit-exact, scheduling only)
     structure_adapter: str = "structure"    # students.json key of the structure student
 
+    background_mode: str = "preserve"
+    geometry: GeometrySettings = field(default_factory=GeometrySettings)
+
+    def __post_init__(self):
+        validate_background_mode(self.background_mode)
+        if not isinstance(self.geometry, GeometrySettings):
+            raise ValueError("geometry must be GeometrySettings")
+
     @property
     def export(self) -> ExportSettings:
-        return EXPORT
+        return (EXPORT if self.geometry.face_budget == EXPORT.decimation_target
+                else replace(EXPORT, decimation_target=self.geometry.face_budget))
 
     def replace(self, **kwargs) -> "Config":
         return replace(self, **kwargs)
+
+
+def validate_background_mode(mode: str) -> str:
+    if mode not in ("auto", "preserve"):
+        raise ValueError("background_mode must be auto or preserve")
+    return mode
 
 
 def config_from_mapping(spec: Mapping[str, Any]) -> Config:
@@ -150,7 +231,7 @@ def config_from_mapping(spec: Mapping[str, Any]) -> Config:
     (names, descriptions) are ignored here; unknown keys inside ``levers`` / ``sampling`` raise."""
     kwargs: Dict[str, Any] = {}
     for key in ("attention_fallback", "threads", "use_structure_graph", "verify_structure_graph",
-                "structure_adapter"):
+                "structure_adapter", "background_mode"):
         if key in spec and spec[key] is not None:
             kwargs[key] = spec[key]
     raw = spec.get("levers")
@@ -176,6 +257,7 @@ def config_from_mapping(spec: Mapping[str, Any]) -> Config:
         if isinstance(value, list):
             sampling[key] = tuple(value)
     kwargs["sampling"] = Sampling(**sampling)
+    kwargs["geometry"] = GeometrySettings.from_mapping(spec.get("geometry"))
     return Config(**kwargs)
 
 

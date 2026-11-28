@@ -103,11 +103,55 @@ def fixed_bake_launch_config(bm: int = 32, bk: int = 8, num_warps: int = 2):
 # ---------------------------------------------------------------------------
 # GPU phase
 # ---------------------------------------------------------------------------
+def clean_mesh(mesh, target, *, fast, timings, sync):
+    """Native TRELLIS cleanup order with Sprint3D's fast simplifier.
+
+    Record each native operation independently; an explicit clean request
+    must not silently switch back to remeshing or delete arbitrary faces.
+    """
+    from .simplify import simplify
+
+    def stage(name, fn):
+        sync()
+        started = time.perf_counter()
+        fn()
+        sync()
+        timings[name] = round(time.perf_counter() - started, 6)
+
+    for phase, budget in (("coarse", target * 3), ("final", target)):
+        if mesh.num_faces > budget:
+            stage(f"clean_{phase}_simplify_s", lambda: simplify(mesh, budget, fast=fast))
+        for name, fn in (
+            ("duplicates", mesh.remove_duplicate_faces),
+            ("nonmanifold", mesh.repair_non_manifold_edges),
+            ("components", lambda: mesh.remove_small_connected_components(1e-5)),
+            ("holes", lambda: mesh.fill_holes(max_hole_perimeter=FILL_HOLES_MAX_PERIMETER)),
+        ):
+            stage(f"clean_{phase}_{name}_s", fn)
+    stage("clean_orientation_s", mesh.unify_face_orientations)
+    if mesh.num_faces <= 0:
+        raise RuntimeError("native cleanup removed the entire mesh")
+
+
 def geometry_gpu_phase(vertices: torch.Tensor, faces: torch.Tensor, grid_size: int, decimation_target: int,
                        texture_size: int, *, mesh_module, bvh_cls, remesh_divisor: int, fast_simplify: bool,
-                       gpu_charts: bool, timings: Dict[str, Any]) -> Dict[str, Any]:
+                       gpu_charts: bool, timings: Dict[str, Any], geometry=None) -> Dict[str, Any]:
     from .remesh import remesh
     from .simplify import simplify
+
+    landscape = geometry is not None and geometry.mode == "landscape"
+    clean = geometry is not None and geometry.mesh_route == "clean"
+    audit = geometry is not None and geometry.audit
+    if landscape and remesh_divisor != 1:
+        raise ValueError("landscape geometry requires full-resolution remesh")
+    if audit:
+        from .topology import intermediate_topology
+        topology = timings.setdefault("topology", {})
+
+        def measure(name, v, f, *, weld=False):
+            started = time.perf_counter()
+            topology[name] = intermediate_topology(v, f, weld=weld)
+            timings.setdefault("topology_seconds", {})[name] = round(time.perf_counter() - started, 6)
 
     aabb = torch.tensor(np.array(AABB), dtype=torch.float32, device="cuda")
     grid = torch.tensor(np.array([grid_size] * 3), dtype=torch.int32, device="cuda")
@@ -116,10 +160,14 @@ def geometry_gpu_phase(vertices: torch.Tensor, faces: torch.Tensor, grid_size: i
     started = time.perf_counter()
     vertices = vertices.cuda()
     faces = faces.cuda()
+    if audit:
+        measure("before_hole_fill", vertices, faces)
     mesh = mesh_module.CuMesh()
     mesh.init(vertices, faces)
     mesh.fill_holes(max_hole_perimeter=FILL_HOLES_MAX_PERIMETER)
     vertices, faces = mesh.read()
+    if audit:
+        measure("hole_fill", vertices, faces)
     timings["fill_holes_s"] = round(time.perf_counter() - started, 3)
 
     torch.cuda.synchronize()
@@ -133,14 +181,28 @@ def geometry_gpu_phase(vertices: torch.Tensor, faces: torch.Tensor, grid_size: i
     scale_extent = (aabb[1] - aabb[0]).max().item()
     resolution = grid.max().item()
     remesh_stats: Dict[str, Any] = {}
-    mesh.init(*remesh(mesh_module.remeshing, vertices, faces, center, scale_extent, resolution, REMESH_BAND,
-                      REMESH_PROJECT, bvh, divisor=remesh_divisor, stats=remesh_stats))
-    simplify(mesh, decimation_target, fast=fast_simplify)
-    timings["simplify_remesh_s"] = round(time.perf_counter() - started, 3)
-    timings["remesh"] = remesh_stats
+    band = geometry.remesh_band if landscape else REMESH_BAND
+    if clean:
+        clean_mesh(mesh, decimation_target, fast=fast_simplify, timings=timings,
+                   sync=torch.cuda.synchronize)
+        timings["clean_s"] = round(time.perf_counter() - started, 3)
+        if audit:
+            measure("clean", *mesh.read())
+    else:
+        mesh.init(*remesh(mesh_module.remeshing, vertices, faces, center, scale_extent,
+                          resolution, band, REMESH_PROJECT, bvh,
+                          divisor=remesh_divisor, stats=remesh_stats))
+        if audit:
+            measure("remesh", *mesh.read())
+        simplify(mesh, decimation_target, fast=fast_simplify)
+        timings["simplify_remesh_s"] = round(time.perf_counter() - started, 3)
+        timings["remesh"] = remesh_stats
 
     t0 = time.perf_counter()
     mesh.remove_degenerate_faces()
+    if audit:
+        measure("simplify", *mesh.read())
+        measure("simplify_welded", *mesh.read(), weld=True)
     if gpu_charts:
         # Single-chart layout: the GPU atlas re-segments the mesh itself and only needs its topology.
         chart_v, chart_f = mesh.read()

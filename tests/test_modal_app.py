@@ -787,7 +787,19 @@ class LoaderExperimentTests(unittest.TestCase):
         self.assertEqual((runtime.cpu, runtime.memory_mib), (4, 16384))
         for key in ("audit", "memory_profile", "aux_gpu", "student_gpu", "optimize_request", "device_atlas"):
             self.assertFalse(getattr(runtime, key))
-        self.assertEqual(m.selected_kernel_seed(), m.KERNEL_CACHE_SEED)
+        self.assertEqual(runtime.autotune_policy, m.DEFAULT_AUTOTUNE_POLICY)
+        # Runtime source changes invalidate immutable seed archives; do not
+        # silently alias incompatible executables to the new fingerprint.
+        with patch.object(m.modal, "is_local", return_value=True):
+            with patch.object(m, "kernel_cache_key", return_value=m.KERNEL_CACHE_SEED["key"]):
+                self.assertEqual(m.selected_kernel_seed(), m.KERNEL_CACHE_SEED)
+            with patch.object(m, "kernel_cache_key", return_value="0" * 64):
+                self.assertEqual(m.selected_kernel_seed(), {})
+        with patch.object(m.modal, "is_local", return_value=False):
+            self.assertEqual(m.selected_kernel_seed(), {})
+        self.assertEqual(m.RuntimeConfig(autotune_policy="full").autotune_policy, "full")
+        with self.assertRaisesRegex(ValueError, "autotune_policy"):
+            m.RuntimeConfig(autotune_policy="invalid")
 
     def test_runtime_parameter_isolation(self):
         from dataclasses import FrozenInstanceError

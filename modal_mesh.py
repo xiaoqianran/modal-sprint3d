@@ -122,7 +122,7 @@ def mesh_optimizations(*, device_atlas=True, stream_overlap=False,
     original_pack = bake.texture_map_to_uint8
 
     def geometry(*args, **kwargs):
-        if kwargs.get("gpu_charts"):
+        if kwargs.get("gpu_charts") and kwargs.get("geometry") is None:
             return gpu_atlas_geometry(*args, **kwargs)
         return original_geometry(*args, **kwargs)
 

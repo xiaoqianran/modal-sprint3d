@@ -59,3 +59,10 @@ def test_sampling_constants():
     assert s.structure_grid_indices == (0, 3, 6, 8, 12)
     assert (s.texture_student_steps, s.texture_student_rescale_t) == (2, 3.0)
     assert (s.hr_requested_resolution, s.hr_max_tokens) == (1536, 49_152)
+
+def test_background_mode():
+    assert C.Config().background_mode == "preserve"
+    assert C.config_from_mapping({"background_mode": "auto"}).background_mode == "auto"
+    assert C.config_from_mapping({"background_mode": "preserve"}).background_mode == "preserve"
+    with pytest.raises(ValueError):
+        C.Config(background_mode="wrong")
