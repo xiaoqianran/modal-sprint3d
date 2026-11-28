@@ -361,7 +361,7 @@ creation, not the latency of subsequent restoration.
 
 Deployment: https://modal.com/apps/huaianer/main/deployed/modal-sprint3d
 
-The deployed app scales from zero to three RTX PRO 6000 containers, keeps
+The deployed app scales from zero to one RTX PRO 6000 container, keeps
 each idle container for 60 seconds and reuses warm containers. It is not
 configured to charge for a permanently warm GPU. The SDK can call
 the persistent deployment directly without creating a new inference app:

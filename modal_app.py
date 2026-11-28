@@ -590,7 +590,7 @@ def load_exact_meta_model(models, path, kwargs):
 # 3. The model stays resident. The whole request runs inside one GPU container.
 @app.cls(
     image=image, gpu=GPU, cpu=CPU, memory=65536, timeout=1800, startup_timeout=1800,
-    min_containers=0, max_containers=3, scaledown_window=60, block_network=True,
+    min_containers=0, max_containers=1, scaledown_window=60, block_network=True,
     enable_memory_snapshot=True, experimental_options={"enable_gpu_snapshot": True},
     volumes={"/data": model_store.with_mount_options(sub_path=SUBPATH, read_only=True),
              "/artifacts": artifacts},
