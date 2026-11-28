@@ -347,6 +347,41 @@ temporary deployment was stopped. The initial snapshot is expensive, and
 cross-worker coverage and end-to-end latency need further measurement
 before default activation. See outputs/snapshot-trial-20261128.
 
+### Deployed snapshot mode (2026-11-28)
+
+GPU memory snapshots are now enabled by default for the deployed
+modal-sprint3d app. The snapshot entry restores the immutable kernel seed,
+loads the model and runs one bundled public sample through the full GLB
+pipeline in a temporary directory. It synchronizes CUDA and releases
+unused allocations before capture. No warmup artifact is published.
+The post-restore entry creates a fresh instance ID and resets the request
+counter. Capture ID, model loading, warmup and capture-entry timings
+are included in each result receipt; those timings describe snapshot
+creation, not the latency of subsequent restoration.
+
+Deployment: https://modal.com/apps/huaianer/main/deployed/modal-sprint3d
+
+The deployed app scales from zero to three RTX PRO 6000 containers, keeps
+each idle container for 60 seconds and reuses warm containers. It is not
+configured to charge for a permanently warm GPU. The SDK can call
+the persistent deployment directly without creating a new inference app:
+
+```python
+import modal, uuid, time
+from modal_app import download_result
+
+model = modal.Cls.from_name("modal-sprint3d", "Sprint3DModel")()
+started = time.perf_counter()
+result = model.smoke.remote(uuid.uuid4().hex, 0)
+download_result(result, "outputs", started)
+```
+
+For a custom image use model.generate.remote(image_bytes, job_id, seed).
+The existing Modal CLI retains ephemeral execution for development; pass
+--deployed to target the deployed class instead. The first invocation may
+create a snapshot; actual restoration performance depends on scheduling
+and snapshot availability, and new input shapes can still incur tuning.
+
 ## Local SDK
 
 PowerShell (from the repository root):

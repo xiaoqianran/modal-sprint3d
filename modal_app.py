@@ -406,16 +406,17 @@ def restore_kernel_seed() -> dict:
 @app.cls(
     image=image, gpu=GPU, cpu=CPU, memory=65536, timeout=1800, startup_timeout=1800,
     min_containers=0, max_containers=3, scaledown_window=60, block_network=True,
+    enable_memory_snapshot=True, experimental_options={"enable_gpu_snapshot": True},
     volumes={"/data": model_store.with_mount_options(sub_path=SUBPATH, read_only=True),
              "/artifacts": artifacts},
 )
 class Sprint3DModel:
-    @modal.enter()
+    @modal.enter(snap=True)
     def load(self):
         entered = time.perf_counter()
         self.kernel_cache = restore_kernel_seed()
-        self.instance_id = uuid.uuid4().hex
-        self.request_index = 0
+        self.capture_id = uuid.uuid4().hex
+        print("SNAP_CAPTURE_LOAD", self.capture_id, flush=True)
         if not weights_ready(Path("/data")):
             raise RuntimeError("weights not prepared or incomplete; run prepare_weights first")
         from sprint3d.pipeline import Sprint3D, configure_process
@@ -433,8 +434,28 @@ class Sprint3DModel:
         self.load_s = time.perf_counter() - started
         if self.model.info.get("fast_attention_backend") != "flash_attn":
             raise RuntimeError("RTX PRO 6000 requires the upstream FA2 backend")
+        print(f"model loaded in {self.load_s:.3f}s, capture={self.capture_id}", flush=True)
+        # Capture the real, original-quality pipeline, not only model weights.
+        # Use only a bundled public sample; never persist warmup output.
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            sample = self._samples()[0]
+            result = self.model.run(sample, root / "warmup.glb", object_id=sha256_file(sample),
+                                    seed=0, work_dir=root)
+            verify_glb(root / "warmup.glb")
+            self.snapshot_warmup_s = result["timings"]["e2e_s"]
+        torch.cuda.synchronize()
+        torch.cuda.empty_cache()
         self.enter_s = time.perf_counter() - entered
-        print(f"model loaded in {self.load_s:.3f}s, enter={self.enter_s:.3f}s instance={self.instance_id}", flush=True)
+        print("SNAP_CAPTURE_READY", self.capture_id, "load_s", self.load_s,
+              "warmup_s", self.snapshot_warmup_s, "capture_init_s", self.enter_s, flush=True)
+
+    @modal.enter(snap=False)
+    def after_restore(self):
+        # These values must be unique to the live container, not the snapshot.
+        self.instance_id = uuid.uuid4().hex
+        self.request_index = 0
+        print("SNAP_POST_ENTER", self.capture_id, self.instance_id, flush=True)
 
     def _generate(self, image_bytes: bytes, job_id: str, seed: int) -> dict:
         from PIL import Image
@@ -503,6 +524,7 @@ class Sprint3DModel:
                 "instance_id": self.instance_id, "request_index": self.request_index,
                 "input_prepare_mode": input_prepare_mode,
                 "enter_s": self.enter_s, "kernel_cache": self.kernel_cache,
+                "snapshot_capture_id": self.capture_id, "snapshot_warmup_s": self.snapshot_warmup_s,
                 "delivery_timings": {
                     "input_validation_sha256_s": validated - request_started,
                     "volume_reload_s": reloaded - validated,
@@ -634,12 +656,12 @@ def download_result(result: dict, output: str, submitted: float) -> dict:
 
 @app.local_entrypoint()
 def main(image_path: str = "", output: str = "outputs", seed: int = 0, count: int = 1,
-         same: int = 0, varied: int = 0, download_workers: int = 4):
+         same: int = 0, varied: int = 0, download_workers: int = 4, deployed: bool = False):
     if not 1 <= download_workers <= 8:
         raise ValueError("download_workers must be between 1 and 8")
     if not 1 <= count <= 100:
         raise ValueError("count must be between 1 and 100")
-    model = Sprint3DModel()
+    model = modal.Cls.from_name("modal-sprint3d", "Sprint3DModel")() if deployed else Sprint3DModel()
     submitted = time.perf_counter()
     if same:
         if image_path or count != 1:
