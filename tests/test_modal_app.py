@@ -1,5 +1,8 @@
 """CPU-only tests for the Modal adapter. No torch or CUDA needed."""
 import json
+import hashlib
+import tarfile
+import zlib
 import csv
 import io
 import zipfile
@@ -32,6 +35,64 @@ class ModalAdapterTests(unittest.TestCase):
             p.write_bytes(b"glTF")
             with self.assertRaises(ValueError):
                 m.verify_glb(p)
+
+    def test_plain_png_fast_path(self):
+        def chunk(kind, data):
+            return (struct.pack(">I", len(data)) + kind + data
+                    + struct.pack(">I", zlib.crc32(kind + data) & 0xffffffff))
+        sig = b"\x89PNG\r\n\x1a\n"
+        header = chunk(b"IHDR", struct.pack(">IIBBBBB", 1, 1, 8, 6, 0, 0, 0))
+        data = chunk(b"IDAT", zlib.compress(b"\0\x01\x02\x03\xff"))
+        end = chunk(b"IEND", b"")
+        self.assertTrue(m.plain_png(sig + header + data + end))
+        self.assertFalse(m.plain_png(sig + header + chunk(b"tEXt", b"a\0b") + data + end))
+        self.assertFalse(m.plain_png(sig + header + data + end + b"tail"))
+        self.assertFalse(m.plain_png(sig + header + data))
+        palette = chunk(b"IHDR", struct.pack(">IIBBBBB", 1, 1, 8, 3, 0, 0, 0))
+        self.assertFalse(m.plain_png(sig + palette + data + end))
+
+    def test_kernel_seed_verified_restore(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source = root / "source"
+            source.mkdir()
+            (source / "sprint3d-triton").mkdir()
+            (source / "sprint3d-triton" / "kernel.cubin").write_bytes(b"kernel")
+            (source / "flexgemm-autotune.json").write_text("{}")
+            archive = root / "seed.tar.gz"
+            with tarfile.open(archive, "w:gz") as f:
+                for name in ("sprint3d-triton", "flexgemm-autotune.json"):
+                    f.add(source / name, arcname=name)
+            sha = m.sha256_file(archive)
+            target = root / "target"
+            with self.assertRaisesRegex(RuntimeError, "checksum"):
+                m.unpack_kernel_seed(archive, target, "0" * 64, ("sprint3d-triton",))
+            m.unpack_kernel_seed(archive, target, sha, ("sprint3d-triton", "flexgemm-autotune.json"))
+            self.assertEqual((target / "sprint3d-triton" / "kernel.cubin").read_bytes(), b"kernel")
+            self.assertEqual((target / "flexgemm-autotune.json").read_text(), "{}")
+            with tarfile.open(archive, "w:gz") as f:
+                f.add(source / "flexgemm-autotune.json", arcname="../escape")
+            with self.assertRaisesRegex(RuntimeError, "unsafe"):
+                m.unpack_kernel_seed(archive, root / "new", m.sha256_file(archive))
+
+    def test_kernel_cache_key(self):
+        key = w.kernel_cache_key()
+        self.assertEqual(len(key), 64)
+        self.assertEqual(key, w.kernel_cache_key())
+        with patch.object(w, "TORCH_UPGRADE", ("changed",)):
+            self.assertNotEqual(key, w.kernel_cache_key())
+
+    def test_stream_download_integrity(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "output.glb.part"
+            raw = struct.pack("<4sII", b"glTF", 2, 16) + b"test"
+            sha = hashlib.sha256(raw).hexdigest()
+            timing = m.download_glb([raw[:7], raw[7:]], p, len(raw), sha)
+            self.assertEqual(p.read_bytes(), raw)
+            self.assertGreaterEqual(timing["sha256_stream_s"], 0)
+            with self.assertRaisesRegex(RuntimeError, "SHA-256"):
+                m.download_glb([raw], p, len(raw), "0" * 64)
+            self.assertFalse(p.exists())
 
     def test_weight_receipt(self):
         with tempfile.TemporaryDirectory() as d:

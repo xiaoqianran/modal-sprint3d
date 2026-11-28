@@ -275,6 +275,25 @@ def build(directory: Path) -> dict:
     return manifest
 
 
+def kernel_cache_key() -> str:
+    """Invalidate executable cache seeds when runtime/build or model sources change."""
+    adapter = (ROOT / "modal_app.py").read_text(encoding="utf-8")
+    recipe = adapter.split("# 2. Build CUDA dependencies", 1)[1].split("# Only these cheap runtime mounts", 1)[0]
+    files = [ROOT / "weights/sources.json", ROOT / "env/patches/utils3d-moge2-compat.patch"]
+    files += sorted((ROOT / "src/sprint3d").rglob("*.py"))
+    return digest(json.dumps({
+        "format": "sprint3d-kernel-seed-v1",
+        "native_key": native_key(), "native_urls": published_urls(),
+        "runtime": [GPU, GPU_ARCH, CLOUD_PYTHON, CUDA_IMAGE, TORCH_UPGRADE, FA2_WHEEL,
+                    NATTEN_WHEEL, NVDIFFRAST_WHEEL, COMMUNITY_WHEELS],
+        "adapter_runtime": [line for line in adapter.splitlines()
+                            if line.startswith(("PIXAL_COMMIT =", "NAF_COMMIT =", "CPU ="))],
+        "image_recipe": digest(recipe.encode()),
+        "sources": {p.relative_to(ROOT).as_posix(): digest(p.read_bytes().replace(b"\r\n", b"\n"))
+                    for p in files},
+    }, sort_keys=True).encode())
+
+
 def verification_key() -> str:
     files = [ROOT / "modal_app.py", ROOT / "weights/sources.json", ROOT / "env/requirements-runtime.lock"]
     files += sorted((ROOT / "src/sprint3d").rglob("*.py"))

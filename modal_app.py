@@ -12,6 +12,7 @@ import sys
 import time
 import uuid
 from pathlib import Path
+from concurrent.futures import ThreadPoolExecutor
 from tempfile import TemporaryDirectory
 
 import modal
@@ -27,10 +28,13 @@ NAF_COMMIT = next(s["code"]["commit"] for s in MANIFEST["sources"] if s["name"] 
 from modal_wheels import (
     GPU, GPU_ARCH, CLOUD_PYTHON, CUDA_IMAGE, FA2_WHEEL, NATTEN_WHEEL,
     NVDIFFRAST_WHEEL, COMMUNITY_WHEELS, COMMUNITY_DEFAULT, BINARY_ONLY,
-    published_urls, wheel_hashes, url_hashes, TORCH_UPGRADE, TORCH_INDEX, TORCH, TRITON,
+    published_urls, wheel_hashes, url_hashes, kernel_cache_key, TORCH_UPGRADE, TORCH_INDEX, TORCH, TRITON,
 )
 CPU = 8
 MAX_IMAGE_BYTES = 20 * 1024 * 1024
+# Only promote an immutable seed after exact-runtime cross-container validation.
+KERNEL_CACHE_SEED = {'key': '4d47fc6c92c29fb60b8e96cc252b136ff488c5e245605ae0da0f46ceb2e64ea9', 'sha256': '269f71d9052dbdf4f04e8d7c957f95e0923e0ed562869d5585c23c77dd9a9ba1'}
+CACHE_NAMES = ("sprint3d-triton", "sprint3d-cuda", "flexgemm-autotune.json")
 
 app = modal.App("modal-sprint3d")
 # A separate, ephemeral app avoids hydrating the expensive GPU image for downloads.
@@ -219,6 +223,15 @@ else:
         .run_commands("find /tmp/native -type f \\( -name '*.sh' -o -name '*.patch' \\) -exec sed -i 's/\\r$//' {} + && WORK_DIR=/tmp/native-build bash /tmp/native/build_native.sh && rm -rf /tmp/native-build /tmp/native")
     )
 
+def selected_kernel_seed() -> dict:
+    if (not modal.is_local() or native_directory or not published_urls()
+            or os.environ.get("SPRINT3D_DISABLE_KERNEL_CACHE") == "1" or not KERNEL_CACHE_SEED):
+        return {}
+    if KERNEL_CACHE_SEED.get("key") != kernel_cache_key():
+        return {}
+    return KERNEL_CACHE_SEED
+
+
 image = (image
     .run_commands(
         f"git clone --quiet --no-checkout https://github.com/TencentARC/Pixal3D.git {REMOTE}/third_party/Pixal3D"
@@ -242,6 +255,7 @@ image = (image
         "TORCH_HOME": "/opt/torch",
         "HF_HUB_OFFLINE": "1",
         "TRANSFORMERS_OFFLINE": "1",
+        "SPRINT3D_KERNEL_CACHE_SEED": json.dumps(selected_kernel_seed(), sort_keys=True),
     })
     # Only these cheap runtime mounts change during ordinary inference-code edits.
     .add_local_dir(ROOT / "src/sprint3d", f"{REMOTE}/src/sprint3d", ignore=["**/__pycache__", "**/*.pyc"])
@@ -274,6 +288,120 @@ def verify_glb(path: Path) -> None:
         raise ValueError("invalid GLB header or length")
 
 
+def plain_png(data: bytes) -> bool:
+    """Fast path for already-normalized, metadata-free 8-bit RGB/RGBA PNGs.
+
+    Pillow verifies the source separately; this only checks the representation.
+    Reject ancillary chunks, animation, interlacing and trailing data so the
+    fast path cannot preserve metadata discarded by the normalizing encoder.
+    """
+    if not data.startswith(b"\x89PNG\r\n\x1a\n"):
+        return False
+    offset = 8
+    header = False
+    pixels = False
+    while offset + 12 <= len(data):
+        size, kind = struct.unpack_from(">I4s", data, offset)
+        end = offset + 12 + size
+        if end > len(data):
+            return False
+        if kind == b"IHDR":
+            if header or offset != 8 or size != 13:
+                return False
+            width, height, depth, color, compression, filter_type, interlace = struct.unpack_from(
+                ">IIBBBBB", data, offset + 8)
+            if not width or not height or depth != 8 or color not in (2, 6) or (compression, filter_type, interlace) != (0, 0, 0):
+                return False
+            header = True
+        elif kind == b"IDAT":
+            if not header:
+                return False
+            pixels = True
+        elif kind == b"IEND":
+            return header and pixels and size == 0 and end == len(data)
+        else:
+            return False
+        offset = end
+    return False
+
+
+def unpack_kernel_seed(archive: Path, target: Path, expected_sha: str, names=CACHE_NAMES) -> None:
+    """Restore a pinned immutable archive into private local paths, never shared writes."""
+    import tarfile
+    from pathlib import PurePosixPath
+
+    if archive.stat().st_size > 256 * 1024**2 or sha256_file(archive) != expected_sha:
+        raise RuntimeError("kernel seed checksum or size mismatch")
+    target.mkdir(parents=True, exist_ok=True)
+    installed = []
+    with TemporaryDirectory(dir=target) as tmp:
+        stage = Path(tmp)
+        try:
+            with tarfile.open(archive, "r:gz") as f:
+                members = []
+                expanded = 0
+                seen = set()
+                for member in f:
+                    path = PurePosixPath(member.name)
+                    if (path.is_absolute() or not path.parts or ".." in path.parts
+                            or path.parts[0] not in CACHE_NAMES or not (member.isfile() or member.isdir())):
+                        raise RuntimeError("unsafe kernel seed entry")
+                    if member.name in seen:
+                        raise RuntimeError("duplicate kernel seed entry")
+                    seen.add(member.name)
+                    expanded += member.size
+                    if len(seen) > 50_000 or expanded > 1024**3:
+                        raise RuntimeError("kernel seed expansion exceeds limits")
+                    if path.parts[0] in names:
+                        members.append(member)
+                f.extractall(stage, members=members, filter="data")
+            for name in names:
+                source = stage / name
+                if not source.exists() or (target / name).exists():
+                    raise RuntimeError("missing cache entry or nonempty target")
+                if name == "flexgemm-autotune.json":
+                    if not isinstance(json.loads(source.read_text(encoding="utf-8")), dict):
+                        raise RuntimeError("invalid FlexGEMM cache")
+                elif not source.is_dir() or not any(source.iterdir()):
+                    raise RuntimeError("empty kernel cache directory")
+            for name in names:
+                os.replace(stage / name, target / name)
+                installed.append(target / name)
+        except BaseException:
+            for path in installed:
+                if path.is_dir():
+                    shutil.rmtree(path)
+                else:
+                    path.unlink(missing_ok=True)
+            raise
+
+
+def restore_kernel_seed() -> dict:
+    started = time.perf_counter()
+    os.environ["TRITON_CACHE_DIR"] = "/tmp/sprint3d-triton"
+    os.environ["CUDA_CACHE_PATH"] = "/tmp/sprint3d-cuda"
+    seed = json.loads(os.environ.get("SPRINT3D_KERNEL_CACHE_SEED", "{}"))
+    if not seed:
+        return {"status": "disabled", "restore_s": 0.0}
+    try:
+        key, sha = seed["key"], seed["sha256"]
+        if any(not re.fullmatch(r"[a-f0-9]{64}", value) for value in (key, sha)):
+            raise ValueError("invalid kernel seed reference")
+        artifacts.reload()
+        archive = Path("/artifacts/kernel-cache") / key / f"{sha}.tar.gz"
+        names = tuple(seed.get("names", CACHE_NAMES))
+        if not names or len(set(names)) != len(names) or any(n not in CACHE_NAMES for n in names):
+            raise ValueError("invalid cache selection")
+        unpack_kernel_seed(archive, Path("/tmp"), sha, names)
+        status = {"status": "restored", "key": key, "sha256": sha, "names": names}
+    except Exception as error:
+        # Fail open: a stale/missing cache cannot block normal inference.
+        status = {"status": "fallback", "reason": f"{type(error).__name__}: {error}"}
+    status["restore_s"] = time.perf_counter() - started
+    print("KERNEL_CACHE " + json.dumps(status), flush=True)
+    return status
+
+
 # 3. The model stays resident. The whole request runs inside one GPU container.
 @app.cls(
     image=image, gpu=GPU, cpu=CPU, memory=65536, timeout=1800, startup_timeout=1800,
@@ -285,6 +413,7 @@ class Sprint3DModel:
     @modal.enter()
     def load(self):
         entered = time.perf_counter()
+        self.kernel_cache = restore_kernel_seed()
         self.instance_id = uuid.uuid4().hex
         self.request_index = 0
         if not weights_ready(Path("/data")):
@@ -342,10 +471,16 @@ class Sprint3DModel:
 
         with TemporaryDirectory() as tmp:
             root = Path(tmp)
-            # Preserve alpha, normalize decoded content to PNG for the upstream pipeline.
+            # Already-normalized PNGs need no decode/re-encode. Keep the
+            # original normalization path for every other representation.
             with Image.open(BytesIO(image_bytes)) as source:
                 mode = "RGBA" if "A" in source.getbands() or "transparency" in source.info else "RGB"
-                source.convert(mode).save(root / "input.png")
+                if source.format == "PNG" and source.mode == mode and not source.info and plain_png(image_bytes):
+                    (root / "input.png").write_bytes(image_bytes)
+                    input_prepare_mode = "png_passthrough"
+                else:
+                    source.convert(mode).save(root / "input.png")
+                    input_prepare_mode = "png_normalized"
             output = root / "output.glb"
             started = time.perf_counter()
             result = self.model.run(root / "input.png", output, object_id=input_sha, seed=seed, work_dir=root)
@@ -366,7 +501,8 @@ class Sprint3DModel:
                 "native_wheel_hashes": json.loads(os.environ.get("SPRINT3D_NATIVE_WHEEL_HASHES", "{}")),
                 "pipeline_wall_s": pipeline_done - started,
                 "instance_id": self.instance_id, "request_index": self.request_index,
-                "enter_s": self.enter_s,
+                "input_prepare_mode": input_prepare_mode,
+                "enter_s": self.enter_s, "kernel_cache": self.kernel_cache,
                 "delivery_timings": {
                     "input_validation_sha256_s": validated - request_started,
                     "volume_reload_s": reloaded - validated,
@@ -458,23 +594,39 @@ class Sprint3DModel:
 
 
 # 4. Local CLI: SDK only, no ML/CUDA packages.
+def download_glb(chunks, temporary: Path, expected_size: int, expected_sha: str) -> dict:
+    started = time.perf_counter()
+    digest = hashlib.sha256()
+    size = 0
+    hash_s = 0.0
+    try:
+        with temporary.open("wb") as f:
+            for chunk in chunks:
+                f.write(chunk)
+                tick = time.perf_counter()
+                digest.update(chunk)
+                hash_s += time.perf_counter() - tick
+                size += len(chunk)
+        downloaded = time.perf_counter()
+        verify_glb(temporary)
+        if size != expected_size or digest.hexdigest() != expected_sha:
+            raise RuntimeError("downloaded GLB size or SHA-256 mismatch")
+        checked = time.perf_counter()
+        return {"download_s": downloaded - started, "sha256_stream_s": hash_s,
+                "download_validation_s": checked - downloaded}
+    except BaseException:
+        temporary.unlink(missing_ok=True)
+        raise
+
+
 def download_result(result: dict, output: str, submitted: float) -> dict:
     dest = Path(output) / result["job_id"]
     dest.mkdir(parents=True, exist_ok=True)
     temporary = dest / "output.glb.part"
-    started = time.perf_counter()
-    with temporary.open("wb") as f:
-        for chunk in artifacts.read_file(result["path"]):
-            f.write(chunk)
-    downloaded = time.perf_counter()
-    verify_glb(temporary)
-    if sha256_file(temporary) != result["sha256"]:
-        raise RuntimeError("downloaded GLB SHA-256 mismatch")
-    checked = time.perf_counter()
+    timings = download_glb(artifacts.read_file(result["path"]), temporary, result["size"], result["sha256"])
     os.replace(temporary, dest / "output.glb")
-    result["local_timings"] = {"download_s": downloaded - started,
-                               "download_validation_s": checked - downloaded,
-                               "submit_to_verified_s": checked - submitted}
+    timings["submit_to_verified_s"] = time.perf_counter() - submitted
+    result["local_timings"] = timings
     atomic_json(dest / "result.json", result)
     print(json.dumps(result, ensure_ascii=False), flush=True)
     return result
@@ -482,7 +634,9 @@ def download_result(result: dict, output: str, submitted: float) -> dict:
 
 @app.local_entrypoint()
 def main(image_path: str = "", output: str = "outputs", seed: int = 0, count: int = 1,
-         same: int = 0, varied: int = 0):
+         same: int = 0, varied: int = 0, download_workers: int = 4):
+    if not 1 <= download_workers <= 8:
+        raise ValueError("download_workers must be between 1 and 8")
     if not 1 <= count <= 100:
         raise ValueError("count must be between 1 and 100")
     model = Sprint3DModel()
@@ -492,8 +646,8 @@ def main(image_path: str = "", output: str = "outputs", seed: int = 0, count: in
             raise ValueError("benchmark requires bundled samples and count=1")
         results = model.benchmark.remote(uuid.uuid4().hex, same, varied, seed)
         returned = time.perf_counter()
-        for result in results:
-            download_result(result, output, submitted)
+        with ThreadPoolExecutor(max_workers=min(download_workers, len(results))) as executor:
+            results = list(executor.map(lambda result: download_result(result, output, submitted), results))
         summary = {
             "same_requested": same, "varied_requested": varied,
             "same_completed": sum(r["benchmark_group"] in ("cold", "same") for r in results),
@@ -516,5 +670,5 @@ def main(image_path: str = "", output: str = "outputs", seed: int = 0, count: in
         calls = [model.generate.spawn(data, job_id, seed) for job_id in ids]
     else:
         calls = [model.smoke.spawn(job_id, seed) for job_id in ids]
-    for call in calls:
-        download_result(call.get(), output, submitted)
+    with ThreadPoolExecutor(max_workers=min(download_workers, len(calls))) as executor:
+        list(executor.map(lambda call: download_result(call.get(), output, submitted), calls))

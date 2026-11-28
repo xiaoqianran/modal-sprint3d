@@ -217,6 +217,46 @@ upsampling and 9.251791 s in shape decoding. A warm container alone is not
 a guarantee of warm kernels for every input. The full per-stage records
 and client download timings are generated under outputs/benchmark-20261128/.
 
+### Completed local delivery baseline
+
+All 16 GLBs were downloaded and verified on PC2 (1,199,953,924 bytes).
+Serial client downloads took 191.4922258 s, with a per-file median of
+10.9541276 s. Local validation median was 0.10045025 s. Remote total
+request median (including artifact persistence) was 11.37571959 s.
+Input preparation median was 1.86693930 s. The complete local receipts and
+aggregate are in outputs/benchmark-20261128/benchmark.json.
+
+### Delivery and input normalization optimization
+
+Four existing GLBs were downloaded twice per mode, alternating 1/4/4/1
+workers. Each transfer streamed SHA-256 and checked exact byte length:
+
+| Workers | Batch wall time (s) |
+| --- | ---: |
+| 1 | 75.331208 |
+| 4 | 31.638034 |
+| 4 | 60.763817 |
+| 1 | 49.893606 |
+
+Mean wall time 62.612407 s (one worker) vs 46.200925 s (four workers),
+26.21% lower in this small test. Network variance is substantial; this is
+not a guaranteed speedup. Default four concurrent client downloads,
+bounded by available results; override with --download-workers 1..8.
+Hashing is integrated into the transfer, and failed partial files are
+removed before publication.
+
+For plain, non-interlaced 8-bit RGB/RGBA PNGs, the adapter verifies the file
+with Pillow and additionally rejects ancillary chunks, extra bytes and
+other representations, then copies the original PNG bytes rather than
+decode/re-encode. Everything else retains the upstream-compatible
+normalization path. Four original sample images were decoded and checked
+pixel-for-pixel against Pillow's normalized PNG. On PC2, default level-6
+encoding alone took approximately 0.993 s (11_img.png), 1.321 s (12_img.png),
+0.163 s (17_img.png), and 0.022 s (1_img.png); representation checking took
+under 1 ms for all four. The input file may be slightly larger than the
+re-encoded PNG; no lossy compression or resolution change is applied.
+Cloud measurements are still required to quantify the end-to-end gain.
+
 ### GitHub-only native wheel installation
 
 With the local wheel override unset, the default image installed both exact
@@ -225,6 +265,84 @@ GPU dependency imports passed in 6.49 s (im-aXy31c6zMEJ74O7A2cfC0L).
 The complete image build returned im-BRQ5C7PGkabr8tS7nFXXTM in 63.400 s
 (reusing existing base layers, no CUDA source compilation). Repeated publish
 verified and reused the immutable GitHub release without rebuilding or uploading.
+
+## Cross-container kernel cache (2026-11-28)
+
+Exact published-wheel environment, RTX PRO 6000, seed 0; three independent
+container instances, identical two public sample images.
+App: https://modal.com/apps/huaianer/main/ap-KzkB97qjC6dwcEi0p7jWRx
+
+| Cache mode | Restore (s) | 11_img.png e2e (s) | 12_img.png e2e (s) |
+| --- | ---: | ---: | ---: |
+| Empty | 0 | 81.121427 | 25.142776 |
+| Triton only | 1.704494 | 62.810130 | 26.006223 |
+| Triton + CUDA + FlexGEMM | 1.200517 | 26.417546 | 9.425847 |
+
+All six GLBs passed remote quality checks and local SHA-256. For each input,
+camera parameters, HR token counts, resolution, and original decoded mesh
+face counts matched across modes. Final remeshed face counts varied (including
+982642 vs 931792 for 12_img.png); this is not byte-identical or a visual
+quality parity claim. The original export settings were unchanged.
+
+For 11_img.png, HR support upsampling decreased from 44.498309 s to
+0.533934 s and shape decode from 18.432227 s to 0.549627 s. Camera latency
+rose from 8.277493 s to 14.818160 s on the combined-cache worker, and its
+CUDA driver cache grew from 63 to 117 files. Driver-dependent cache reuse
+is not guaranteed. These comparisons do not isolate CUDA cache benefits
+from FlexGEMM autotune benefits.
+
+The baseline created 515 Triton files (25,528,779 bytes), 63 CUDA cache
+files (149,943,858 bytes), and FlexGEMM JSON (49,358 bytes). Gzip archive
+38,076,599 bytes; save including Volume commit 2.491271 s.
+SHA-256: 269f71d9052dbdf4f04e8d7c957f95e0923e0ed562869d5585c23c77dd9a9ba1.
+The production seed is content-addressed in the existing artifacts Volume:
+
+    kernel-cache/4d47fc6c92c29fb60b8e96cc252b136ff488c5e245605ae0da0f46ceb2e64ea9/269f71d9052dbdf4f04e8d7c957f95e0923e0ed562869d5585c23c77dd9a9ba1.tar.gz
+
+The final fingerprint includes the exact GPU, runtime, published native
+wheel hashes, original sources, image build recipe, Pixal3D source commit,
+and CPU configuration. The final alias was verified by streaming the
+entire 38,076,599-byte archive and matching its SHA-256; the actual GPU
+integration test used the same bytes under the earlier fingerprint.
+At startup the seed is restored into private /tmp directories before
+importing CUDA/FlexGEMM. No shared mutable cache, background scanner,
+extra Volume or per-request cache upload. Missing, incompatible or corrupt
+seeds fall back to normal inference. A new workspace without this Volume
+seed also falls back. Set SPRINT3D_DISABLE_KERNEL_CACHE=1 to disable.
+Seed coverage is limited to tested inputs; new shapes may still tune.
+Cache seed refresh is an explicit experimental operation, not an automatic
+production task.
+
+### Integrated adapter regression
+
+App: https://modal.com/apps/huaianer/main/ap-rnrHFW94xXz1skrt9z93SN
+Restore 2.903141 s; load 71.172913 s; enter 74.671 s.
+No native recompile; environment-only image layer took 2.42 s.
+
+| Sample | Inference (s) | Input prepare (s) | Remote total (s) | Faces |
+| --- | ---: | ---: | ---: | ---: |
+| 11_img.png | 26.235915 | 0.029208 | 27.910343 | 946407 |
+| 12_img.png | 8.985081 | 0.028107 | 10.652554 | 932746 |
+
+Both passed original GLB checks and concurrent local streaming SHA-256.
+Client network was unusually slow in this run (56.454 s for two parallel
+downloads); no guaranteed transfer-speed claim is made. The original
+1.985 s / 1.910 s PNG normalization is reduced to roughly 0.03 s for
+these exact plain PNGs. All stage timings and receipts are in
+outputs/cache-trial-20261128 and outputs/cache-integrated-20261128.
+
+### GPU Snapshot exploratory trial
+
+Separate deployed app, no production snapshot setting changed.
+Initial model load 91.702689 s, warmup 83.891793 s, first remote call wall
+210.177164 s, first inference 7.465309 s. The second container restored
+the same capture ID (c5fb945a957c4865859dc18115efc3aa) with a different
+post-restore instance ID. Platform logs show restore at 16:45:24 and
+post-enter at 16:45:45 local log time (about 21 s); full second remote call
+wall 80.964640 s includes scheduling and delivery, inference 7.519843 s.
+Both GLBs passed remote and local verification. The initial snapshot is
+expensive, and cross-worker coverage and end-to-end latency need further
+measurement before default activation. See outputs/snapshot-trial-20261128.
 
 ## Local SDK
 
