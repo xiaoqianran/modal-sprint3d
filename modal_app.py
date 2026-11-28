@@ -13,6 +13,7 @@ import time
 import uuid
 from pathlib import Path
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from tempfile import TemporaryDirectory
 
 import modal
@@ -33,10 +34,27 @@ from modal_wheels import (
 CPU = 4
 MAX_IMAGE_BYTES = 20 * 1024 * 1024
 # Exact checkpoint assignment + shared frozen DINOv3 passed two real GLB smoke tests.
-# Prefer whole-checkpoint GPU materialization; fast remains the explicit CPU fallback.
+# Isolate whole-checkpoint GPU materialization; auxiliary/Student/request routes are opt-in.
+# fast remains the explicit CPU reference.
 LOAD_MODE = os.environ.get("SPRINT3D_LOAD_MODE", "gpu")
 LOAD_AUDIT = os.environ.get("SPRINT3D_LOAD_AUDIT", "0") == "1"
 PROFILE_MEMORY = os.environ.get("SPRINT3D_PROFILE_MEMORY", "0") == "1"
+OPTIMIZE_REQUEST = os.environ.get("SPRINT3D_OPTIMIZE_REQUEST", "0") == "1"
+RETAIN_ALLOCATOR = os.environ.get("SPRINT3D_RETAIN_ALLOCATOR", "1") == "1"
+CONVERTED_CACHE = os.environ.get("SPRINT3D_CONVERTED_CACHE", "off")
+AUX_GPU = os.environ.get("SPRINT3D_AUX_GPU", "0") == "1"
+STUDENT_GPU = os.environ.get("SPRINT3D_STUDENT_GPU", "0") == "1"
+PREFETCH_BASE = os.environ.get("SPRINT3D_PREFETCH_BASE", "0") == "1"
+SHARE_NAF = os.environ.get("SPRINT3D_SHARE_NAF", "0") == "1"
+DEVICE_ATLAS = os.environ.get("SPRINT3D_DEVICE_ATLAS", "0") == "1"
+STREAM_OVERLAP = os.environ.get("SPRINT3D_STREAM_OVERLAP", "0") == "1"
+GPU_TEXTURE_PACK = os.environ.get("SPRINT3D_GPU_TEXTURE_PACK", "0") == "1"
+if CONVERTED_CACHE not in ("off", "read", "build"):
+    raise ValueError("converted cache must be off, read or build")
+if CONVERTED_CACHE == "build" and LOAD_MODE != "fast":
+    raise ValueError("converted cache must be built with the CPU reference loader")
+if CONVERTED_CACHE == "read" and LOAD_MODE not in ("gpu", "gpu_stream"):
+    raise ValueError("converted cache read requires a GPU loader")
 RESOURCE_CPU = int(os.environ.get("SPRINT3D_RESOURCE_CPU", str(CPU)))
 RESOURCE_MEMORY = int(os.environ.get("SPRINT3D_RESOURCE_MEMORY", "16384"))
 GPU_LOAD_MODES = ("gpu", "gpu_stream")
@@ -274,10 +292,20 @@ image = (image
     # Only these cheap runtime mounts change during ordinary inference-code edits.
     .env({"SPRINT3D_LOAD_MODE": LOAD_MODE, "SPRINT3D_LOAD_AUDIT": str(int(LOAD_AUDIT)),
           "SPRINT3D_PROFILE_MEMORY": str(int(PROFILE_MEMORY)),
-          "SPRINT3D_RESOURCE_CPU": str(RESOURCE_CPU), "SPRINT3D_RESOURCE_MEMORY": str(RESOURCE_MEMORY)})
+          "SPRINT3D_RESOURCE_CPU": str(RESOURCE_CPU), "SPRINT3D_RESOURCE_MEMORY": str(RESOURCE_MEMORY),
+          "SPRINT3D_OPTIMIZE_REQUEST": str(int(OPTIMIZE_REQUEST)),
+          "SPRINT3D_RETAIN_ALLOCATOR": str(int(RETAIN_ALLOCATOR)),
+          "SPRINT3D_CONVERTED_CACHE": CONVERTED_CACHE,
+          "SPRINT3D_AUX_GPU": str(int(AUX_GPU)),
+          "SPRINT3D_STUDENT_GPU": str(int(STUDENT_GPU)),
+          "SPRINT3D_PREFETCH_BASE": str(int(PREFETCH_BASE)),
+          "SPRINT3D_SHARE_NAF": str(int(SHARE_NAF)),
+          "SPRINT3D_DEVICE_ATLAS": str(int(DEVICE_ATLAS)),
+          "SPRINT3D_STREAM_OVERLAP": str(int(STREAM_OVERLAP)),
+          "SPRINT3D_GPU_TEXTURE_PACK": str(int(GPU_TEXTURE_PACK))})
     .add_local_dir(ROOT / "src/sprint3d", f"{REMOTE}/src/sprint3d", ignore=["**/__pycache__", "**/*.pyc"])
     .add_local_file(ROOT / "weights/sources.json", f"{REMOTE}/weights/sources.json")
-    .add_local_python_source("modal_wheels")
+    .add_local_python_source("modal_wheels", "modal_mesh")
 )
 
 
@@ -295,14 +323,102 @@ def sha256_file(path: Path) -> str:
     return digest.hexdigest()
 
 
-def verify_glb(path: Path) -> None:
-    with path.open("rb") as f:
-        header = f.read(12)
+def verify_glb_header(header: bytes, actual_size: int) -> None:
     if len(header) != 12:
         raise ValueError("truncated GLB")
     magic, version, size = struct.unpack("<4sII", header)
-    if magic != b"glTF" or version != 2 or size != path.stat().st_size or size <= 12:
+    if magic != b"glTF" or version != 2 or size != actual_size or size <= 12:
         raise ValueError("invalid GLB header or length")
+
+
+def verify_glb(path: Path) -> None:
+    with path.open("rb") as f:
+        verify_glb_header(f.read(12), os.fstat(f.fileno()).st_size)
+
+
+def inspect_glb(path: Path) -> tuple[int, str]:
+    """Validate the header, length and SHA-256 in one sequential read."""
+    digest = hashlib.sha256()
+    with path.open("rb") as f:
+        size = os.fstat(f.fileno()).st_size
+        header = f.read(12)
+        verify_glb_header(header, size)
+        digest.update(header)
+        actual = len(header)
+        for block in iter(lambda: f.read(4 * 1024 * 1024), b""):
+            digest.update(block)
+            actual += len(block)
+        if actual != size:
+            raise RuntimeError("GLB changed during integrity verification")
+    return size, digest.hexdigest()
+
+
+def validate_smoke_glb(path: Path, sample: str) -> dict:
+    """Run the existing mesh/PBR smoke check before publication."""
+    import trimesh
+
+    started = time.perf_counter()
+    mesh = trimesh.load(path, force="mesh", process=False)
+    material = mesh.visual.material
+    if not 0 < len(mesh.faces) <= 1_010_000:
+        raise RuntimeError("GLB face count outside the accepted range")
+    if material.baseColorTexture is None or material.baseColorTexture.size != (4096, 4096):
+        raise RuntimeError("GLB base color texture is not 4096x4096")
+    if material.metallicRoughnessTexture is None:
+        raise RuntimeError("GLB is missing its metallic-roughness texture")
+    return {"passed": True, "sample": sample, "faces": len(mesh.faces),
+            "texture_size": list(material.baseColorTexture.size),
+            "validation_s": time.perf_counter() - started}
+
+
+def existing_job(dest: Path, request: dict):
+    """Never overwrite a published or ambiguous partial job."""
+    receipt = dest / "result.json"
+    if not receipt.is_file():
+        if dest.exists():
+            raise RuntimeError(f"incomplete existing job {dest.name}; preserve it for recovery")
+        return None
+    result = json.loads(receipt.read_text(encoding="utf-8"))
+    if result["request"] != request:
+        raise ValueError("job_id already used with a different request")
+    if result["job_id"] != dest.name or result["path"] != f"jobs/{dest.name}/output.glb":
+        raise RuntimeError("existing job receipt path mismatch")
+    size, digest = inspect_glb(dest / "output.glb")
+    if (size, digest) != (result["size"], result["sha256"]):
+        raise RuntimeError("existing GLB does not match its receipt")
+    if result.get("delivery_version") == 2:
+        if (dest / "input.png").stat().st_size != result["normalized_input_size"]:
+            raise RuntimeError("existing input does not match its receipt")
+        camera = json.loads((dest / "camera.json").read_text(encoding="utf-8"))
+        if (camera["object_id"] != dest.name or camera["image"] != "input.png"
+                or camera["camera"] != result["stats"]["camera"]
+                or camera["prepared_size"] != result["stats"]["prepared_size"]):
+            raise RuntimeError("existing camera metadata does not match its receipt")
+    return result
+
+
+def publish_job(stage: Path, dest: Path, report: dict) -> None:
+    """Promote a closed, verified directory on the same Volume filesystem."""
+    if dest.exists():
+        raise RuntimeError(f"refusing to replace existing job {dest.name}")
+    atomic_json(stage / "result.json", report)
+    # Not a distributed lock/transaction: callers must serialize equal job IDs.
+    os.rename(stage, dest)
+
+
+@contextmanager
+def artifact_stage(stage: Path):
+    """Only clean incomplete private scratch; preserve complete receipts for retry."""
+    if (stage / "result.json").exists():
+        raise RuntimeError(f"verified staging for {stage.name} requires recovery")
+    if stage.exists():
+        shutil.rmtree(stage)
+    stage.mkdir(parents=True)
+    try:
+        yield stage
+    finally:
+        if stage.exists() and not (stage / "result.json").exists():
+            shutil.rmtree(stage)
 
 
 def plain_png(data: bytes) -> bool:
@@ -473,6 +589,147 @@ def memory_sample():
     return result
 
 
+def apply_meta_lora(model, rank=256, alpha=256.0, dropout=0.0, init=True):
+    """Create only LoRA structure: the pinned release overwrites every adapter weight."""
+    from sprint3d.students.lora import LoRALinear, lora_target_names
+
+    adapters = []
+    for name in lora_target_names(model):
+        base = model.get_submodule(name)
+        parent_name, leaf = name.rsplit(".", 1)
+        wrapped = LoRALinear(base, rank, alpha, dropout, device="meta", init=False)
+        setattr(model.get_submodule(parent_name), leaf, wrapped)
+        adapters.append(wrapped)
+    return adapters
+
+
+def bind_gpu_lora_state(model, state):
+    """Assign GPU-resident student tensors without random initialization or a second copy."""
+    import torch
+    from sprint3d.students.lora import lora_parameter_names
+
+    params = dict(model.named_parameters())
+    names = set(lora_parameter_names(model))
+    if names != set(state):
+        raise ValueError("student tensor keys differ from the LoRA parameter set")
+    if not names:
+        raise ValueError("student has no LoRA parameters")
+    plans = []
+    for name in sorted(names):
+        target, source = params[name], state[name]
+        parent_name, leaf = name.rsplit(".", 1)
+        parent = model.get_submodule(parent_name)
+        wrapper = model.get_submodule(parent_name.rsplit(".", 1)[0])
+        device = wrapper.base.weight.device
+        if (not target.is_meta or device.type != "cuda" or source.device != device
+                or source.shape != target.shape or source.dtype != target.dtype):
+            raise ValueError(f"student tensor device, shape or dtype mismatch: {name}")
+        plans.append((parent, leaf, target, source))
+    with torch.no_grad():
+        for parent, leaf, target, source in plans:
+            # Use independent allocations, like the original LoRA constructor.
+            value = torch.empty_strided(target.shape, target.stride(),
+                                        dtype=target.dtype, device=source.device)
+            value.copy_(source)
+            setattr(parent, leaf, torch.nn.Parameter(value, requires_grad=target.requires_grad))
+    if any(param.is_meta for name, param in model.named_parameters() if name in names):
+        raise RuntimeError("unmaterialized student parameter")
+    return len(plans)
+
+
+def load_moge_gpu(model_name, device):
+    """Use the pinned MoGe2 architecture and exact CPU-reference tensor layout."""
+    import torch
+    from unittest.mock import patch
+    from moge.model.v2 import MoGeModel
+
+    checkpoint = torch.load(model_name, map_location=device, weights_only=True)
+    linspace = torch.linspace
+
+    def cpu_linspace(*args, **kwargs):
+        kwargs.setdefault("device", "cpu")
+        return linspace(*args, **kwargs)
+
+    with patch.object(torch, "linspace", cpu_linspace), torch.device("meta"):
+        model = MoGeModel(**checkpoint["model_config"])
+    expected = model.state_dict()
+    source = checkpoint["model"]
+    if set(source) != set(expected) or any(name not in expected for name, _ in model.named_buffers()):
+        raise ValueError("MoGe checkpoint is not a complete persistent state")
+    if (len(list(model.named_parameters(remove_duplicate=False))) != len(list(model.named_parameters()))
+            or len(list(model.named_buffers(remove_duplicate=False))) != len(list(model.named_buffers()))):
+        raise ValueError("MoGe tied tensors require original loader")
+    with torch.no_grad():
+        for name, target in expected.items():
+            value = source[name]
+            if value.shape != target.shape or value.device != torch.device(device):
+                raise ValueError(f"MoGe tensor shape/device differs: {name}")
+            materialized = torch.empty_strided(target.shape, target.stride(),
+                                               dtype=target.dtype, device=device)
+            materialized.copy_(value)
+            source[name] = materialized
+    model.load_state_dict(source, strict=True, assign=True)
+    assert_materialized(model)
+    return model.eval()
+
+
+class CheckpointPrefetch:
+    """At most one next checkpoint in flight, on a separate CUDA stream."""
+
+    def __init__(self, paths):
+        self.paths = iter(paths)
+        self.pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="weight-prefetch")
+        self.path = None
+        self.future = None
+        self.hits = 0
+        self.skipped = 0
+
+    @staticmethod
+    def _read(path):
+        import torch
+        from safetensors.torch import load_file
+
+        with torch.cuda.device(0):
+            stream = torch.cuda.Stream()
+            with torch.cuda.stream(stream):
+                result = load_file(str(path), device="cuda:0")
+            stream.synchronize()
+            return result
+
+    def _advance(self):
+        import torch
+
+        self.path = next(self.paths, None)
+        self.future = None
+        if self.path is not None:
+            free, _ = torch.cuda.mem_get_info()
+            if free >= self.path.stat().st_size + 16 * 2**30:
+                self.future = self.pool.submit(self._read, self.path)
+            else:
+                self.skipped += 1
+
+    def take(self, path):
+        import torch
+
+        if path.resolve() != self.path:
+            raise ValueError(f"checkpoint order differs from pinned pipeline: {path}")
+        if self.future is None:
+            from safetensors.torch import load_file
+            raw = load_file(str(path), device="cuda:0")
+        else:
+            raw = self.future.result()
+            self.hits += 1
+            stream = torch.cuda.current_stream()
+            for tensor in raw.values():
+                tensor.record_stream(stream)
+        self._advance()
+        return raw
+
+    def close(self):
+        self.pool.shutdown(wait=True, cancel_futures=True)
+        self.future = None
+
+
 def load_profiled_model(config, weights, mode="baseline"):
     """Measure upstream loading; experimental accelerations are scoped to startup."""
     from contextlib import ExitStack
@@ -484,6 +741,8 @@ def load_profiled_model(config, weights, mode="baseline"):
 
     if mode not in ("baseline", "shared", "fast", *GPU_LOAD_MODES):
         raise ValueError(f"unknown load mode {mode}")
+    if CONVERTED_CACHE == "build" and mode != "fast":
+        raise ValueError("cache build requires CPU-reference Meta loading")
     started = time.perf_counter()
     weights.apply_environment()
     source = str(weights.source_dir())
@@ -497,8 +756,9 @@ def load_profiled_model(config, weights, mode="baseline"):
     else:
         os.environ.pop("FLEX_GEMM_AUTOTUNE_CACHE_PATH", None)
     from pixal3d import models
-    from pixal3d.trainers.flow_matching.mixins.image_conditioned_proj import DINOv3ViTModel
-    from sprint3d.students import load as student_load, fold as student_fold
+    from pixal3d.trainers.flow_matching.mixins.image_conditioned_proj import DINOv3ViTModel, DinoV3ProjFeatureExtractor
+    from sprint3d import auxiliary
+    from sprint3d.students import load as student_load, fold as student_fold, lora as student_lora
     from sprint3d.stages import conditioning
 
     events = []
@@ -506,6 +766,13 @@ def load_profiled_model(config, weights, mode="baseline"):
     bootstrap_s = time.perf_counter() - started
     original_base = models.from_pretrained
     original_dino = DINOv3ViTModel.from_pretrained
+    original_students = student_load.load_release
+    original_equal = conditioning._state_dicts_equal
+    original_moge = inference.load_moge_model
+    gpu_aux = mode in GPU_LOAD_MODES and AUX_GPU
+    gpu_students = mode in GPU_LOAD_MODES and STUDENT_GPU
+    prefetch = None
+    naf_models = {}
 
     def record(stage, label, tick, **details):
         event = {"stage": stage, "label": label, "seconds": time.perf_counter() - tick, **details}
@@ -529,15 +796,22 @@ def load_profiled_model(config, weights, mode="baseline"):
         tick = time.perf_counter()
         if mode == "fast" or mode in GPU_LOAD_MODES:
             try:
-                model = load_exact_meta_model(models, path, kwargs, mode=mode, audit=LOAD_AUDIT)
+                model = load_exact_meta_model(models, path, kwargs, mode=mode, audit=LOAD_AUDIT,
+                                              prefetch=prefetch)
             except (ValueError, RuntimeError, TypeError, NotImplementedError, OSError) as error:
-                if mode in GPU_LOAD_MODES or isinstance(error, torch.cuda.OutOfMemoryError):
+                if mode in GPU_LOAD_MODES or CONVERTED_CACHE == "build" or isinstance(error, torch.cuda.OutOfMemoryError):
                     raise
                 record("meta_rejected", Path(path).name, tick, reason=str(error)[:240])
             else:
-                torch.cuda.synchronize()
+                if prefetch is not None:
+                    torch.cuda.current_stream().synchronize()
+                else:
+                    torch.cuda.synchronize()
                 route = "meta_assign" if mode == "fast" else mode
-                record("base", Path(path).name, tick, route=route,
+                cache_status = getattr(model, "_modal_checkpoint_cache", "off")
+                if hasattr(model, "_modal_checkpoint_cache"):
+                    del model._modal_checkpoint_cache
+                record("base", Path(path).name, tick, route=route, converted_cache=cache_status,
                        audited_tensors=len(model.state_dict()) if LOAD_AUDIT and mode in GPU_LOAD_MODES else 0)
                 return model
         model = original_base(path, **kwargs)
@@ -551,24 +825,175 @@ def load_profiled_model(config, weights, mode="baseline"):
                     and Path(str(args[0])).resolve() == (weights.root_dir() / "dinov3").resolve())
         key = str(args[0]) if eligible else None
         hit = key is not None and key in shared
-        model = shared[key] if hit else original_dino(*args, **kwargs)
+        route = "shared" if hit else "upstream"
+        if hit:
+            model = shared[key]
+        elif eligible and gpu_aux:
+            model, route = transformers_gpu_load(original_dino, args, kwargs)
+        else:
+            model = original_dino(*args, **kwargs)
         if eligible and not hit:
             model.eval().requires_grad_(False)
             shared[key] = model
-        record("dinov3", str(args[0]) if args else "encoder", tick, reused=hit)
+        record("dinov3", str(args[0]) if args else "encoder", tick, reused=hit, route=route)
         return model
 
+    def transformers_gpu_load(loader, args, kwargs):
+        try:
+            loaded = loader(*args, **kwargs, device_map={"": 0})
+            assert_materialized(loaded)
+            if any(p.device.type != "cuda" for p in loaded.parameters()):
+                raise ValueError("direct auxiliary loader left CPU parameters")
+            return loaded, "gpu"
+        except (ValueError, RuntimeError, TypeError, NotImplementedError, ImportError) as error:
+            if isinstance(error, torch.cuda.OutOfMemoryError):
+                raise
+            print("AUX_GPU_FALLBACK", type(error).__name__, str(error)[:200], flush=True)
+        loaded = None
+        return loader(*args, **kwargs), "upstream_fallback"
+
+    def moge(device="cuda", model_name=None):
+        tick = time.perf_counter()
+        route = "upstream"
+        local = weights.root_dir() / "moge2" / "model.pt"
+        model = None
+        if gpu_aux and model_name is not None and Path(model_name).resolve() == local.resolve():
+            try:
+                target = torch.device(device)
+                if target.type != "cuda":
+                    raise ValueError("MoGe direct load requires CUDA")
+                model = load_moge_gpu(model_name, f"cuda:{target.index if target.index is not None else 0}")
+                route = "gpu_meta_assign"
+            except (ValueError, RuntimeError, TypeError, NotImplementedError, KeyError, AttributeError) as error:
+                if isinstance(error, torch.cuda.OutOfMemoryError):
+                    raise
+                route = "upstream_fallback"
+                print("MOGE_GPU_FALLBACK", type(error).__name__, str(error)[:200], flush=True)
+        if model is None:
+            model = original_moge(device=device, model_name=model_name) if model_name is not None else original_moge(device=device)
+        torch.cuda.synchronize()
+        record("moge", "load_moge_model", tick, route=route)
+        return model
+
+    def read_students(directory, names=student_load.STUDENTS, verify_sha256=False, device="cpu", keys=None):
+        tick = time.perf_counter()
+        target = torch.device(config.device)
+        if target.type != "cuda":
+            raise ValueError("GPU student loader requires CUDA")
+        index = target.index if target.index is not None else torch.cuda.current_device()
+        state = original_students(directory, names, verify_sha256=verify_sha256,
+                                  device=f"cuda:{index}", keys=keys)
+        torch.cuda.synchronize()
+        record("students_read", "load_release", tick, route="gpu",
+               adapters=len(state), tensors=sum(len(v.state) for v in state.values()))
+        if LOAD_AUDIT:
+            from safetensors import safe_open
+            audit_started = time.perf_counter()
+            audited = 0
+            for student in state.values():
+                with safe_open(student.source, framework="pt", device="cpu") as handle:
+                    if set(handle.keys()) != set(student.state):
+                        raise RuntimeError("student checkpoint keys differ")
+                    for name, value in student.state.items():
+                        reference = handle.get_tensor(name)
+                        if value.shape != reference.shape or value.dtype != reference.dtype:
+                            raise RuntimeError(f"student checkpoint layout mismatch: {name}")
+                        a = value.detach().contiguous().reshape(-1).view(torch.uint8).cpu()
+                        b = reference.contiguous().reshape(-1).view(torch.uint8)
+                        if not torch.equal(a, b):
+                            raise RuntimeError(f"student checkpoint bytes differ: {name}")
+                        audited += 1
+            record("students_audit", "load_release", audit_started, tensors=audited)
+        return state
+
+    def bind_students(model, state):
+        tick = time.perf_counter()
+        count = bind_gpu_lora_state(model, state)
+        if LOAD_AUDIT:
+            params = dict(model.named_parameters())
+            for name, source in state.items():
+                a = params[name].detach().contiguous().reshape(-1).view(torch.uint8)
+                b = source.detach().contiguous().reshape(-1).view(torch.uint8)
+                if not torch.equal(a, b):
+                    raise RuntimeError(f"bound student tensor bytes differ: {name}")
+        record("students_bind", type(model).__name__, tick, route="gpu_assign", tensors=count,
+               audited_tensors=count if LOAD_AUDIT else 0)
+        return count
+
+    def same_weights(left, right):
+        return left is right or original_equal(left, right)
+
     with ExitStack() as stack:
+        if mode == "gpu" and PREFETCH_BASE and not LOAD_AUDIT and CONVERTED_CACHE == "off":
+            root = Path(weights.model_dir())
+            args = json.loads((root / "pipeline.json").read_text(encoding="utf-8"))["args"]
+            names = inference.Pixal3DImageTo3DPipeline.model_names_to_load
+            paths = [Path(str(root / value) + ".safetensors").resolve() for name, value in args["models"].items()
+                     if name in names]
+            if len(paths) != 7 or not all(path.is_file() and path.is_relative_to(root.resolve()) for path in paths):
+                raise ValueError("prefetch requires the seven pinned local checkpoints")
+            prefetch = CheckpointPrefetch(paths)
+            stack.callback(prefetch.close)
+            prefetch._advance()
+        if gpu_aux:
+            from transformers import AutoModelForImageSegmentation
+            original_rembg = AutoModelForImageSegmentation.from_pretrained
+
+            def rembg(cls, *args, **kwargs):
+                tick = time.perf_counter()
+                if (len(args) == 1 and kwargs == {"trust_remote_code": True}
+                        and Path(str(args[0])).resolve() == (weights.root_dir() / "rmbg2").resolve()):
+                    model, route = transformers_gpu_load(original_rembg, args, kwargs)
+                else:
+                    model, route = original_rembg(*args, **kwargs), "upstream"
+                record("rmbg", "from_pretrained", tick, route=route)
+                return model
+
+            stack.enter_context(patch.object(AutoModelForImageSegmentation, "from_pretrained", classmethod(rembg)))
+        if mode in GPU_LOAD_MODES and SHARE_NAF:
+            original_aux = auxiliary.use_pinned_auxiliary_models
+
+            def pinned_aux(inference_module, root, sources=None):
+                info = original_aux(inference_module, root, sources)
+                pinned = sources or auxiliary.load_sources()
+                if auxiliary.local_copy(root, pinned["naf"]) is None:
+                    raise ValueError("NAF sharing requires the pinned local release")
+                original_naf = DinoV3ProjFeatureExtractor._load_naf
+
+                def share_naf(extractor):
+                    if extractor.naf_model is not None:
+                        return
+                    tick = time.perf_counter()
+                    key = str(next(extractor.model.parameters()).device)
+                    reused = key in naf_models
+                    if reused:
+                        extractor.naf_model = naf_models[key]
+                    else:
+                        original_naf(extractor)
+                        if extractor.naf_model.training or any(p.requires_grad for p in extractor.naf_model.parameters()):
+                            raise RuntimeError("NAF must be frozen in eval mode")
+                        naf_models[key] = extractor.naf_model
+                    record("naf", key, tick, reused=reused)
+                stack.enter_context(patch.object(DinoV3ProjFeatureExtractor, "_load_naf", share_naf))
+                return info
+
+            stack.enter_context(patch.object(auxiliary, "use_pinned_auxiliary_models", pinned_aux))
         stack.enter_context(patch.object(models, "from_pretrained", base))
         stack.enter_context(patch.object(DINOv3ViTModel, "from_pretrained", classmethod(dino)))
+        stack.enter_context(patch.object(conditioning, "_state_dicts_equal", same_weights))
+        if gpu_students:
+            stack.enter_context(patch.object(student_load, "load_release", read_students))
+            stack.enter_context(patch.object(student_lora, "apply_lora", apply_meta_lora))
+            stack.enter_context(patch.object(student_lora, "bind_lora_state", bind_students))
+        else:
+            stack.enter_context(patch.object(student_load, "load_release", timed("students_read", original_students)))
         for module, name, label in (
             (inference, "init_pipeline", "pipeline"),
-            (inference, "load_moge_model", "moge"),
-            (student_load, "load_release", "students_read"),
             (student_fold, "fold_lora", "lora_fold"),
             (conditioning, "verify_shared_weights", "verify_conditioning"),
         ):
             stack.enter_context(patch.object(module, name, timed(label, getattr(module, name))))
+        stack.enter_context(patch.object(inference, "load_moge_model", moge))
         model = Sprint3D.load(config, weights)
     torch.cuda.synchronize()
     if mode in GPU_LOAD_MODES:
@@ -583,6 +1008,18 @@ def load_profiled_model(config, weights, mode="baseline"):
         routes = [e["label"] for e in events if e["stage"] == "base" and e.get("route") == mode]
         if len(routes) != len(expected_names) or set(routes) != expected_names:
             raise RuntimeError(f"incomplete GPU loader route: {routes}")
+    if gpu_students:
+        reads = [e for e in events if e["stage"] == "students_read" and e.get("route") == "gpu"]
+        bindings = [e for e in events if e["stage"] == "students_bind" and e.get("route") == "gpu_assign"]
+        if len(reads) != 1 or reads[0]["adapters"] != 4 or len(bindings) != 4:
+            raise RuntimeError("incomplete pinned GPU student route")
+        if sum(e["tensors"] for e in bindings) != reads[0]["tensors"]:
+            raise RuntimeError("incomplete GPU student tensor assignment")
+    if CONVERTED_CACHE == "build":
+        routes = [e for e in events if e["stage"] == "base" and e.get("route") == "meta_assign"]
+        if len(routes) != 7 or any(e.get("converted_cache") not in
+                                    ("prepared", "already_prepared", "not_worth_storing") for e in routes):
+            raise RuntimeError("incomplete converted checkpoint build")
     extractors = conditioning.extractors_of(model.pipe)
     ids = {id(extractor.model) for _, extractor in extractors}
     if mode != "baseline" and len(ids) != 1:
@@ -590,10 +1027,23 @@ def load_profiled_model(config, weights, mode="baseline"):
     if any(extractor.model.training or any(p.requires_grad for p in extractor.model.parameters())
            for _, extractor in extractors):
         raise RuntimeError("DINOv3 must remain frozen and in eval mode")
+    naf_instances = {id(extractor.naf_model) for _, extractor in extractors
+                     if getattr(extractor, "use_naf_upsample", False)}
+    naf_shared = mode in GPU_LOAD_MODES and SHARE_NAF
+    if naf_shared and (len(naf_instances) != 1 or any(
+            extractor.naf_model is None or extractor.naf_model.training
+            or any(p.requires_grad for p in extractor.naf_model.parameters())
+            for _, extractor in extractors if getattr(extractor, "use_naf_upsample", False))):
+        raise RuntimeError("expected one frozen NAF instance")
     profile = {"mode": mode, "total_s": time.perf_counter() - started, "bootstrap_s": bootstrap_s,
                "pipeline_load_s": model.info.get("pipeline_load_s"),
                "students_load_s": model.info.get("students_load_s"),
                "dino_instances": len(ids), "extractors": len(extractors), "events": events,
+               "student_route": "gpu_assign" if gpu_students else "upstream",
+               "prefetch_base": prefetch is not None, "aux_gpu": gpu_aux,
+               "prefetch_hits": prefetch.hits if prefetch is not None else 0,
+               "prefetch_skipped": prefetch.skipped if prefetch is not None else 0,
+               "naf_shared": naf_shared, "naf_instances": len(naf_instances),
                "resident_allocated_bytes": torch.cuda.memory_allocated(),
                "resident_reserved_bytes": torch.cuda.memory_reserved(),
                "peak_allocated_bytes": torch.cuda.max_memory_allocated()}
@@ -601,7 +1051,97 @@ def load_profiled_model(config, weights, mode="baseline"):
     return model, profile
 
 
-def materialize_checkpoint(weight_file, expected, mode):
+def converted_checkpoint_identity(weight_file, expected):
+    """Bind derived artifacts to immutable source/config and exact target tensor layout."""
+    import torch
+
+    source = next(item for item in MANIFEST["sources"] if item["name"] == "pixal3d")
+    relative = weight_file.relative_to(Path("/data") / source["local_dir"])
+    entries = {entry["path"]: entry for entry in source["files"]}
+    checkpoint = entries[relative.as_posix()]
+    config = entries[relative.with_suffix(".json").as_posix()]
+    layout = {name: [list(t.shape), str(t.dtype), list(t.stride())]
+              for name, t in expected.items()}
+    identity = {
+        "schema": 1, "release": RELEASE, "pixal_commit": PIXAL_COMMIT,
+        "torch": str(torch.__version__), "source": relative.as_posix(),
+        "source_sha256": checkpoint["sha256"], "source_size": checkpoint["size"],
+        "config_sha256": config["sha256"],
+        "layout_sha256": hashlib.sha256(json.dumps(layout, sort_keys=True).encode()).hexdigest(),
+    }
+    key = hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
+    return Path("/artifacts/converted-weights") / key, identity
+
+
+def find_converted_checkpoint(weight_file, expected, audit=False):
+    root, identity = converted_checkpoint_identity(weight_file, expected)
+    try:
+        receipt = json.loads((root / "receipt.json").read_text(encoding="utf-8"))
+        if receipt["identity"] != identity or receipt["verified"] is not True:
+            return None
+        sha = receipt["sha256"]
+        if not isinstance(sha, str) or not re.fullmatch(r"[a-f0-9]{64}", sha):
+            return None
+        payload = root / f"{sha}.safetensors"
+        size = receipt["size"]
+        if not isinstance(size, int) or not 0 < size < identity["source_size"] or payload.stat().st_size != size:
+            return None
+        if audit and sha256_file(payload) != sha:
+            return None
+        return payload
+    except (OSError, ValueError, TypeError, KeyError):
+        return None
+
+
+def prepare_converted_checkpoint(weight_file, expected, state):
+    """Explicit one-time CPU-reference build; never overwrite the pinned originals."""
+    import torch
+    from safetensors import safe_open
+    from safetensors.torch import save_file
+
+    root, identity = converted_checkpoint_identity(weight_file, expected)
+    target_size = sum(t.numel() * t.element_size() for t in expected.values())
+    savings = identity["source_size"] - target_size
+    if savings < max(128 * 2**20, identity["source_size"] // 10):
+        return "not_worth_storing"
+    if find_converted_checkpoint(weight_file, expected, audit=True) is not None:
+        return "already_prepared"
+    if (sha256_file(weight_file) != identity["source_sha256"]
+            or sha256_file(weight_file.with_suffix(".json")) != identity["config_sha256"]):
+        raise RuntimeError("pinned checkpoint or config hash mismatch")
+    root.mkdir(parents=True, exist_ok=True)
+    temporary = root / f".{uuid.uuid4().hex}.tmp"
+    try:
+        packed = {name: tensor.detach().contiguous() for name, tensor in state.items()}
+        save_file(packed, str(temporary))
+        del packed
+        with torch.no_grad(), safe_open(str(temporary), framework="pt", device="cpu") as handle:
+            if set(handle.keys()) != set(state):
+                raise RuntimeError("converted checkpoint keys differ")
+            for name, tensor in state.items():
+                actual = handle.get_tensor(name)
+                if actual.shape != tensor.shape or actual.dtype != tensor.dtype:
+                    raise RuntimeError(f"converted checkpoint metadata mismatch: {name}")
+                a = actual.contiguous().reshape(-1).view(torch.uint8)
+                b = tensor.detach().contiguous().reshape(-1).view(torch.uint8)
+                if not torch.equal(a, b):
+                    raise RuntimeError(f"converted checkpoint bytes differ: {name}")
+        sha = sha256_file(temporary)
+        size = temporary.stat().st_size
+        if identity["source_size"] - size < max(128 * 2**20, identity["source_size"] // 10):
+            return "not_worth_storing"
+        os.replace(temporary, root / f"{sha}.safetensors")
+        artifacts.commit()
+        atomic_json(root / "receipt.json", {"identity": identity, "sha256": sha, "size": size,
+                                          "verified": True})
+        artifacts.commit()
+        print("CONVERTED_CACHE_PUBLISHED", identity["source"], size, savings, flush=True)
+        return "prepared"
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+def materialize_checkpoint(weight_file, expected, mode, strict_dtype=False, prefetch=None):
     """Keep upstream target dtype/stride, with CPU, whole-GPU or streamed-GPU reads."""
     import torch
     from safetensors import safe_open
@@ -640,12 +1180,15 @@ def materialize_checkpoint(weight_file, expected, mode):
                 source = get_tensor(k)
                 if source.shape != v.shape:
                     raise ValueError(f"checkpoint shape differs: {k}")
-                if source.dtype == v.dtype and source.stride() == v.stride():
-                    state[k] = source
-                else:
-                    target = torch.empty_strided(v.shape, v.stride(), dtype=v.dtype, device=device)
-                    target.copy_(source)
-                    state[k] = target
+                if strict_dtype and source.dtype != v.dtype:
+                    raise ValueError(f"converted checkpoint dtype differs: {k}")
+                # Match the independent storage of the CPU -> CUDA reference.
+                # A safetensors view can otherwise retain checkpoint storage and
+                # a nonzero offset, even when its dtype and stride match.
+                target = torch.empty_strided(v.shape, v.stride(), dtype=v.dtype, device=device)
+                target.copy_(source)
+                state[k] = target
+                if source.dtype != v.dtype or source.stride() != v.stride():
                     converted += 1
 
     if mode == "gpu_stream":
@@ -654,7 +1197,7 @@ def materialize_checkpoint(weight_file, expected, mode):
             consume(handle.keys(), handle.get_tensor)
     else:
         # Pop as we bind: converted source tensors are no longer retained.
-        raw = load_file(str(weight_file), device=device)
+        raw = prefetch.take(weight_file) if prefetch is not None else load_file(str(weight_file), device=device)
         consume(tuple(raw), raw.pop)
     return state, converted
 
@@ -671,7 +1214,9 @@ def audit_checkpoint(weight_file, model, expected):
             reference = torch.empty_strided(target.shape, target.stride(), dtype=target.dtype, device="cpu")
             reference.copy_(source)
             value = actual[key]
-            if value.device.type != "cuda" or value.dtype != reference.dtype or value.stride() != reference.stride():
+            if (value.device.type != "cuda" or value.dtype != reference.dtype
+                    or value.stride() != reference.stride() or value.storage_offset() != 0
+                    or (value.numel() and value.data_ptr() % 256 != 0)):
                 raise RuntimeError(f"GPU tensor layout mismatch: {key}")
             # Byte comparison also detects signed-zero, NaN payload and conversion differences.
             lhs = value.detach().contiguous().reshape(-1).view(torch.uint8).cpu()
@@ -680,7 +1225,7 @@ def audit_checkpoint(weight_file, model, expected):
                 raise RuntimeError(f"CPU/GPU weight parity mismatch: {key}")
 
 
-def load_exact_meta_model(models, path, kwargs, mode="fast", audit=False):
+def load_exact_meta_model(models, path, kwargs, mode="fast", audit=False, prefetch=None):
     """Skip overwritten initialization, preserving the original CPU copy semantics."""
     import torch
 
@@ -709,13 +1254,41 @@ def load_exact_meta_model(models, path, kwargs, mode="fast", audit=False):
     if (len(list(model.named_parameters(remove_duplicate=False))) != len(list(model.named_parameters()))
             or len(list(model.named_buffers(remove_duplicate=False))) != len(list(model.named_buffers()))):
         raise ValueError("tied parameters or buffers require upstream initialization")
-    state, converted = materialize_checkpoint(weight_file, expected, mode)
+    cache_status = "off"
+    cached = None
+    if mode in GPU_LOAD_MODES and CONVERTED_CACHE == "read":
+        from safetensors import SafetensorError
+
+        cache_status = "miss"
+        try:
+            cached = find_converted_checkpoint(weight_file, expected, audit=audit)
+            if cached is not None:
+                state, converted = materialize_checkpoint(cached, expected, mode, strict_dtype=True)
+                cache_status = "hit"
+        except (OSError, ValueError, KeyError, TypeError, RuntimeError, SafetensorError) as error:
+            if isinstance(error, torch.cuda.OutOfMemoryError):
+                raise
+            cached = None
+            cache_status = "fallback"
+            print("CONVERTED_CACHE_FALLBACK", weight_file.name, str(error)[:240], flush=True)
+    if cached is None:
+        state, converted = materialize_checkpoint(weight_file, expected, mode, prefetch=prefetch)
+    if mode == "fast" and CONVERTED_CACHE == "build":
+        cache_status = prepare_converted_checkpoint(weight_file, expected, state)
     model.load_state_dict(state, strict=True, assign=True)
+    model._modal_checkpoint_cache = cache_status
     if audit and mode in GPU_LOAD_MODES:
         audit_checkpoint(weight_file, model, expected)
     print("META_ASSIGN " + json.dumps({"model": Path(path).name, "mode": mode,
           "tensors": len(state), "converted": converted,
           "audited": bool(audit and mode in GPU_LOAD_MODES)}), flush=True)
+    assert_materialized(model)
+    return model
+
+
+def assert_materialized(model):
+    import torch
+
     if any(t.is_meta for t in (*model.parameters(), *model.buffers())):
         raise ValueError("unmaterialized parameter or buffer")
     # Audit ordinary attributes too. Do not silently accept another
@@ -734,7 +1307,340 @@ def load_exact_meta_model(models, path, kwargs, mode="fast", audit=False):
         for attr, value in vars(module).items():
             if has_meta(value, set()):
                 raise ValueError(f"unmaterialized attribute {name}.{attr}")
-    return model
+
+
+def prepare_rgb_in_memory(model, image_path, object_id, work_dir, timer):
+    """Same pinned RGB preprocessing and camera math, without a PNG round trip."""
+    import math
+    import numpy as np
+    import torch
+    from PIL import Image
+
+    def preprocess():
+        with Image.open(image_path) as source:
+            return model.pipe.preprocess_image(source)
+
+    image = timer.timed("preprocess_s", preprocess)
+
+    def camera():
+        rgb = image if image.mode == "RGB" else image.convert("RGB")
+        width = rgb.width
+        image_np = np.array(rgb).astype(np.float32) / 255.0
+        image_tensor = torch.from_numpy(image_np).permute(2, 0, 1).to(model.config.device)
+        with torch.no_grad():
+            output = model.moge.infer(image_tensor)
+        intrinsics = output["intrinsics"].squeeze().cpu().numpy()
+        fx = intrinsics[0, 0] * width
+        angle = 2 * math.atan(width / (2 * fx))
+        distance = model.inference.distance_from_fov(
+            angle, torch.tensor([-1.0, 0.0, 0.0]), torch.tensor([0, 511]), 1.0, 512
+        )["distance_from_x"]
+        return {"camera_angle_x": angle, "distance": distance, "mesh_scale": 1.0}
+
+    return image, timer.timed("camera_s", camera)
+
+
+def enter_shared_naf(conditioning):
+    """Install the request's guide memo once per distinct encoder object."""
+    from sprint3d.stages.conditioning import extractors_of
+
+    seen = set()
+    try:
+        for _, extractor in extractors_of(conditioning.pipe):
+            if not getattr(extractor, "use_naf_upsample", False):
+                continue
+            extractor._load_naf()
+            encoder = getattr(extractor.naf_model, "image_encoder", None)
+            if encoder is None or id(encoder) in seen or not callable(getattr(encoder, "forward_encoder", None)):
+                continue
+            seen.add(id(encoder))
+            had = "forward_encoder" in encoder.__dict__
+            old = encoder.__dict__.get("forward_encoder")
+            encoder.forward_encoder = conditioning._make_forward_encoder(encoder)
+            conditioning._installed.append((encoder, had, old))
+    except BaseException:
+        conditioning.__exit__(None, None, None)
+        raise
+    return conditioning
+
+
+def allocator_needs_trim(torch):
+    """Keep reusable blocks only with ample headroom on the single RTX PRO 6000."""
+    try:
+        free, _ = torch.cuda.mem_get_info()
+        cached = torch.cuda.memory_reserved() - torch.cuda.memory_allocated()
+        return free < 16 * 2**30 or cached > 24 * 2**30
+    except (RuntimeError, OSError):
+        return True
+
+
+def run_gpu_pipeline(model, image_path, output_path, object_id, seed, work_dir,
+                     dump_dir=None, retain_cache=False):
+    """Request-local adapter: keep upstream stages, joins, parity and error cleanup."""
+    import gc
+    import torch
+    from contextlib import ExitStack
+    from functools import partial
+    from unittest.mock import patch
+    from sprint3d.pipeline import write_parity_record
+    from sprint3d.runtime.streams import RequestExecutor
+
+    counts = {"stage_kept": 0, "stage_trimmed": 0}
+    original_empty = RequestExecutor.empty_cache
+
+    def guarded_empty(executor):
+        if allocator_needs_trim(torch):
+            counts["stage_trimmed"] += 1
+            return original_empty(executor)
+        counts["stage_kept"] += 1
+
+    model._keep = {} if dump_dir is not None else None
+    completed = False
+    try:
+        with ExitStack() as stack:
+            stack.enter_context(patch.object(model, "_prepare_image", partial(prepare_rgb_in_memory, model)))
+            if retain_cache:
+                stack.enter_context(patch.object(RequestExecutor, "empty_cache", guarded_empty))
+            with torch.no_grad():
+                result = model._run(Path(image_path), Path(output_path), object_id, int(seed), Path(work_dir))
+        if dump_dir is not None:
+            write_parity_record(Path(dump_dir), model._keep, result)
+        completed = True
+    finally:
+        model._keep = None
+        gc.collect()
+        trim = not completed or not retain_cache or allocator_needs_trim(torch)
+        if trim:
+            torch.cuda.empty_cache()
+    result["stats"]["allocator"] = {**counts, "retain": retain_cache, "end_trimmed": trim,
+                                      "reserved_bytes": torch.cuda.memory_reserved(),
+                                      "allocated_bytes": torch.cuda.memory_allocated(),
+                                      "peak_reserved_bytes": torch.cuda.max_memory_reserved()}
+    result["stats"]["camera_input"] = "memory_rgb"
+    return result
+
+
+PARITY_STAGES = (
+    "preprocess_s", "camera_s", "ss_condition_s", "ss_initial_noise_s",
+    "ss_rollout_s", "ss_decode_support_s", "lr_condition_s", "lr_initial_noise_s",
+    "lr_rollout_s", "hr_upsampled_coords", "hr_upsample_support_s",
+)
+
+
+def parity_value(value):
+    """Ordered fingerprints of original stage outputs, without changing values."""
+    import torch
+    import numpy as np
+    from PIL import Image
+
+    if torch.is_tensor(value):
+        cpu = value.detach().cpu().contiguous()
+        raw = cpu.reshape(-1).view(torch.uint8).numpy()
+        result = {"dtype": str(cpu.dtype), "shape": list(cpu.shape),
+                  "sha256": hashlib.sha256(memoryview(raw)).hexdigest()}
+        if cpu.ndim == 2 and cpu.shape[1] == 4 and cpu.dtype in (torch.int32, torch.int64):
+            coords = cpu.numpy()
+            order = np.lexsort(tuple(coords[:, i] for i in reversed(range(4))))
+            result["sorted_sha256"] = hashlib.sha256(coords[order].tobytes()).hexdigest()
+        return result
+    if torch.is_tensor(getattr(value, "coords", None)) and torch.is_tensor(getattr(value, "feats", None)):
+        return {"coords": parity_value(value.coords), "feats": parity_value(value.feats)}
+    if isinstance(value, Image.Image):
+        return {"mode": value.mode, "size": list(value.size),
+                "sha256": hashlib.sha256(value.tobytes()).hexdigest()}
+    if isinstance(value, dict):
+        return {str(k): parity_value(v) for k, v in sorted(value.items())}
+    if isinstance(value, (tuple, list)):
+        return [parity_value(v) for v in value]
+    if isinstance(value, np.ndarray):
+        array = np.ascontiguousarray(value)
+        if array.dtype.hasobject:
+            raise TypeError("object array is not a numeric audit value")
+        return {"dtype": str(array.dtype), "shape": list(array.shape),
+                "sha256": hashlib.sha256(array.tobytes()).hexdigest()}
+    if isinstance(value, np.generic):
+        return value.item()
+    if value is None or isinstance(value, (int, float, str, bool)):
+        return value
+    raise TypeError(f"unsupported audit stage value: {type(value).__name__}")
+
+
+@contextmanager
+def trace_parity_stages():
+    """Audit only; never apply to normal timing or snapshot warmup."""
+    from unittest.mock import patch
+    from sprint3d.runtime.timing import StageTimer
+    from sprint3d.stages import shape
+
+    trace = {}
+    original_timed = StageTimer.timed
+    original_support = shape.select_fine_support
+
+    def timed(timer, key, fn):
+        value = original_timed(timer, key, fn)
+        if key in PARITY_STAGES:
+            trace[key] = parity_value(value)
+        return value
+
+    def select_support(upsampled, *args, **kwargs):
+        trace["hr_upsampled_coords"] = parity_value(getattr(upsampled, "coords", upsampled))
+        return original_support(upsampled, *args, **kwargs)
+
+    with patch.object(StageTimer, "timed", timed), patch.object(shape, "select_fine_support", select_support):
+        yield trace
+
+
+def finish_job_commit(results, started=None):
+    """One durable commit for complete bundles; only return success afterwards."""
+    if not results:
+        return
+    commit_started = time.perf_counter()
+    artifacts.commit()
+    committed = time.perf_counter()
+    commit_id = uuid.uuid4().hex
+    for result in results:
+        request_started = result.pop("_commit_started", started)
+        result["batch_commit_id"] = commit_id
+        result["batch_commit_size"] = len(results)
+        result["delivery_timings"].update(
+            artifact_commit_s=committed - commit_started,
+            remote_total_s=committed - request_started,
+        )
+
+
+@prepare_app.function(image=download_image, cpu=1, memory=1024, timeout=120,
+                      max_containers=1, single_use_containers=True, retries=0,
+                      volumes={"/artifacts": artifacts})
+def acceptance_delivery_probe(run_id: str, action: str) -> dict:
+    """Real Volume v2 mount, isolated synthetic fixtures, never production jobs."""
+    if not re.fullmatch(r"accept_[a-f0-9]{32}", run_id):
+        raise ValueError("invalid acceptance namespace")
+    root = Path("/artifacts/.acceptance") / run_id
+    artifacts.reload()
+    raw = struct.pack("<4sII", b"glTF", 2, 16) + b"test"
+    request = {"input_sha256": hashlib.sha256(b"acceptance").hexdigest(), "seed": 0, "release": RELEASE}
+    camera = {"camera_angle_x": 1.0, "distance": 2.0, "mesh_scale": 1.0}
+
+    def fixture(job_id):
+        stage = root / ".staging" / job_id
+        report = {"job_id": job_id, "request": request, "path": f"jobs/{job_id}/output.glb",
+                  "size": len(raw), "sha256": hashlib.sha256(raw).hexdigest(),
+                  "delivery_version": 2, "normalized_input_size": 3,
+                  "stats": {"camera": camera, "prepared_size": [1, 1]}, "delivery_timings": {}}
+        with artifact_stage(stage):
+            (stage / "output.glb").write_bytes(raw)
+            (stage / "input.png").write_bytes(b"png")
+            atomic_json(stage / "camera.json", {"object_id": job_id, "image": "input.png",
+                                                "camera": camera, "prepared_size": [1, 1]})
+            atomic_json(stage / "result.json", report)
+        return stage, report
+
+    result = {"instance": uuid.uuid4().hex, "action": action,
+              "container_task_id": os.environ.get("MODAL_TASK_ID")}
+    if action == "seed":
+        root.mkdir(parents=True, exist_ok=False)
+        (root / "jobs").mkdir()
+        fixture("recover")
+        partial = root / ".staging" / "partial"
+        partial.mkdir()
+        (partial / "output.partial.glb").write_bytes(b"partial")
+        (root / "jobs" / "ambiguous").mkdir()
+        artifacts.commit()
+    elif action == "recover":
+        stage = root / ".staging" / "recover"
+        report = existing_job(stage, request)
+        if report is None:
+            raise RuntimeError("committed staging receipt missing")
+        publish_job(stage, root / "jobs" / "recover", report)
+        with artifact_stage(root / ".staging" / "partial") as clean:
+            if (clean / "output.partial.glb").exists():
+                raise RuntimeError("stale scratch was not cleared")
+        try:
+            existing_job(root / "jobs" / "ambiguous", request)
+        except RuntimeError as exc:
+            if "incomplete existing job" not in str(exc):
+                raise
+        else:
+            raise RuntimeError("ambiguous job accepted")
+        if not (root / "jobs" / "ambiguous").is_dir():
+            raise RuntimeError("ambiguous public directory removed")
+        rows = [report]
+        for i in range(3):
+            job_id = f"batch_{i}"
+            stage, row = fixture(job_id)
+            publish_job(stage, root / "jobs" / job_id, row)
+            rows.append(row)
+        tick = time.perf_counter()
+        for row in rows:
+            row["_commit_started"] = tick
+        finish_job_commit(rows)
+        if len({r["batch_commit_id"] for r in rows}) != 1 or any(r["batch_commit_size"] != 4 for r in rows):
+            raise RuntimeError("wrong microbatch commit")
+        result["rows"] = rows
+    elif action == "verify":
+        reports = []
+        for job_id in ("recover", "batch_0", "batch_1", "batch_2"):
+            dest = root / "jobs" / job_id
+            report = existing_job(dest, request)
+            if report is None:
+                raise RuntimeError("committed job not visible")
+            try:
+                existing_job(dest, dict(request, seed=1))
+            except ValueError as exc:
+                if "different request" not in str(exc):
+                    raise
+            else:
+                raise RuntimeError("mismatched identity accepted")
+            reports.append(report)
+        result["rows"] = reports
+    elif action in ("fault_stage", "fault_rename"):
+        # Explicit opt-in hard process/container exit. A durable marker makes
+        # platform retries bounded: a retry must not repeat the destructive fault.
+        marker = root / f"{action}.json"
+        if marker.exists():
+            raise RuntimeError(f"fault marker already committed: {action}")
+        stage, report = fixture(action)
+        atomic_json(marker, {"action": action, "request": request})
+        artifacts.commit()
+        if action == "fault_rename":
+            publish_job(stage, root / "jobs" / action, report)
+        print("ACCEPTANCE_HARD_EXIT", action, flush=True)
+        os._exit(86)
+    elif action == "fault_recover":
+        states = {}
+        for job_id in ("fault_stage", "fault_rename"):
+            marker = root / f"{job_id}.json"
+            if not marker.is_file():
+                raise RuntimeError(f"hard fault checkpoint not reached: {job_id}")
+            stage, dest = root / ".staging" / job_id, root / "jobs" / job_id
+            final = existing_job(dest, request)
+            if final is not None:
+                states[job_id] = "published_visible"
+                # If both views survive, both must be consistent.
+                if stage.exists():
+                    staged = existing_job(stage, request)
+                    if staged["sha256"] != final["sha256"]:
+                        raise RuntimeError("conflicting staged and published files")
+                    states[job_id] = "both_verified"
+            else:
+                staged = existing_job(stage, request)
+                if staged is None:
+                    raise RuntimeError(f"both durable views lost: {job_id}")
+                publish_job(stage, dest, staged)
+                states[job_id] = "recovered_staging"
+        artifacts.commit()
+        result["states"] = states
+    elif action == "fault_verify":
+        for job_id in ("fault_stage", "fault_rename"):
+            if existing_job(root / "jobs" / job_id, request) is None:
+                raise RuntimeError(f"recovered hard-fault job not visible: {job_id}")
+    elif action == "cleanup":
+        if root.exists():
+            shutil.rmtree(root)
+            artifacts.commit()
+    else:
+        raise ValueError(f"unknown acceptance action: {action}")
+    return result
 
 
 # 3. The model stays resident. The whole request runs inside one GPU container.
@@ -779,10 +1685,11 @@ class Sprint3DModel:
         with TemporaryDirectory() as tmp:
             root = Path(tmp)
             sample = self._samples()[0]
-            result = self.model.run(sample, root / "warmup.glb", object_id=sha256_file(sample),
-                                    seed=0, work_dir=root)
+            result = self._run_pipeline(sample, root / "warmup.glb", object_id=sha256_file(sample),
+                                        seed=0, work_dir=root, warmup=True)
             verify_glb(root / "warmup.glb")
             self.snapshot_warmup_s = result["timings"]["e2e_s"]
+            self.warmup_timings = result["timings"]
         torch.cuda.synchronize()
         torch.cuda.empty_cache()
         if PROFILE_MEMORY:
@@ -790,6 +1697,27 @@ class Sprint3DModel:
         self.enter_s = time.perf_counter() - entered
         print("SNAP_CAPTURE_READY", self.capture_id, "load_s", self.load_s,
               "warmup_s", self.snapshot_warmup_s, "capture_init_s", self.enter_s, flush=True)
+
+    def _run_pipeline(self, image_path, output_path, object_id, seed, work_dir, dump_dir=None, warmup=False):
+        from contextlib import ExitStack
+        from unittest.mock import patch
+
+        with ExitStack() as stack:
+            if self.load_profile.get("naf_shared"):
+                from sprint3d.stages.conditioning import SharedConditioning
+                stack.enter_context(patch.object(SharedConditioning, "__enter__", enter_shared_naf))
+            if LOAD_MODE in GPU_LOAD_MODES and OPTIMIZE_REQUEST:
+                from modal_mesh import mesh_optimizations
+                mesh_stats = stack.enter_context(mesh_optimizations(
+                    device_atlas=DEVICE_ATLAS, stream_overlap=STREAM_OVERLAP,
+                    gpu_texture_pack=GPU_TEXTURE_PACK, audit=LOAD_AUDIT and not warmup))
+                result = run_gpu_pipeline(self.model, image_path, output_path, object_id, seed, work_dir,
+                                          dump_dir=dump_dir,
+                                          retain_cache=RETAIN_ALLOCATOR and not warmup and not LOAD_AUDIT)
+                result["stats"]["mesh_runtime"] = mesh_stats
+                return result
+            return self.model.run(image_path, output_path, object_id=object_id, seed=seed,
+                                  work_dir=work_dir, dump_dir=dump_dir)
 
     @modal.enter(snap=False)
     def after_restore(self):
@@ -799,7 +1727,20 @@ class Sprint3DModel:
         self.post_enter_memory = memory_sample() if PROFILE_MEMORY else {}
         print("SNAP_POST_ENTER", self.capture_id, self.instance_id, flush=True)
 
-    def _generate(self, image_bytes: bytes, job_id: str, seed: int) -> dict:
+    @modal.method()
+    def runtime_identity(self):
+        return {"experiment": {"mode": LOAD_MODE, "audit": LOAD_AUDIT, "memory_profile": PROFILE_MEMORY,
+                               "cpu": RESOURCE_CPU, "memory_mib": RESOURCE_MEMORY},
+                "runtime_policy": {"optimize_request": OPTIMIZE_REQUEST, "retain_allocator": RETAIN_ALLOCATOR,
+                                   "converted_cache": CONVERTED_CACHE, "aux_gpu": AUX_GPU, "student_gpu": STUDENT_GPU,
+                                   "prefetch_base": PREFETCH_BASE, "share_naf": SHARE_NAF,
+                                   "device_atlas": DEVICE_ATLAS, "stream_overlap": STREAM_OVERLAP,
+                                   "gpu_texture_pack": GPU_TEXTURE_PACK},
+                "instance_id": self.instance_id, "capture_id": self.capture_id,
+                "load_profile_mode": self.load_profile["mode"]}
+
+    def _generate(self, image_bytes: bytes, job_id: str, seed: int, *,
+                  reload_volume=True, defer_commit=False, smoke_sample=None) -> dict:
         from PIL import Image
         from sprint3d.pipeline import camera_record
         from io import BytesIO
@@ -819,46 +1760,69 @@ class Sprint3DModel:
         input_sha = hashlib.sha256(image_bytes).hexdigest()
         request = {"input_sha256": input_sha, "seed": seed, "release": RELEASE}
         validated = time.perf_counter()
-        artifacts.reload()
+        if reload_volume:
+            artifacts.reload()
         reloaded = time.perf_counter()
         dest = Path("/artifacts/jobs") / job_id
-        receipt = dest / "result.json"
-        if receipt.is_file():
-            existing = json.loads(receipt.read_text(encoding="utf-8"))
-            if existing["request"] != request:
-                raise ValueError("job_id already used with a different request")
-            verify_glb(dest / "output.glb")
-            if sha256_file(dest / "output.glb") != existing["sha256"]:
-                raise RuntimeError("existing GLB does not match its receipt")
+        existing = existing_job(dest, request)
+        if existing is not None:
+            if smoke_sample is not None:
+                existing["smoke"] = validate_smoke_glb(dest / "output.glb", smoke_sample)
+            existing["cache_hit"] = True
             return existing
 
-        with TemporaryDirectory() as tmp:
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        staging = dest.parent.parent / ".staging" / job_id
+        if (staging / "result.json").exists():
+            recovered = existing_job(staging, request)
+            if smoke_sample is not None:
+                recovered["smoke"] = validate_smoke_glb(staging / "output.glb", smoke_sample)
+            recovered["commit_scope"] = "batch" if defer_commit else "job"
+            recovered["recovered_staging"] = True
+            recovered["delivery_timings"]["recovery_s"] = time.perf_counter() - request_started
+            publish_job(staging, dest, recovered)
+            if defer_commit:
+                recovered["_commit_started"] = request_started
+            else:
+                finish_job_commit([recovered], request_started)
+            return recovered
+        # Keep preprocessing/parity scratch on local disk. Final input and GLB
+        # are written once into an unpublished directory outside the jobs tree.
+        with TemporaryDirectory() as tmp, artifact_stage(staging) as stage:
             root = Path(tmp)
+            input_path = stage / "input.png"
             # Already-normalized PNGs need no decode/re-encode. Keep the
             # original normalization path for every other representation.
             with Image.open(BytesIO(image_bytes)) as source:
                 mode = "RGBA" if "A" in source.getbands() or "transparency" in source.info else "RGB"
                 if source.format == "PNG" and source.mode == mode and not source.info and plain_png(image_bytes):
-                    (root / "input.png").write_bytes(image_bytes)
+                    input_path.write_bytes(image_bytes)
                     input_prepare_mode = "png_passthrough"
                 else:
-                    source.convert(mode).save(root / "input.png")
+                    source.convert(mode).save(input_path)
                     input_prepare_mode = "png_normalized"
-            output = root / "output.glb"
+            output = stage / "output.glb"
             started = time.perf_counter()
             dump_dir = root / "parity" if LOAD_AUDIT else None
-            result = self.model.run(root / "input.png", output, object_id=input_sha, seed=seed, work_dir=root,
-                                    dump_dir=dump_dir)
+            stage_trace = None
+            if dump_dir is not None:
+                with trace_parity_stages() as stage_trace:
+                    result = self._run_pipeline(input_path, output, object_id=input_sha, seed=seed,
+                                                work_dir=root, dump_dir=dump_dir)
+            else:
+                result = self._run_pipeline(input_path, output, object_id=input_sha, seed=seed,
+                                            work_dir=root)
             pipeline_done = time.perf_counter()
-            verify_glb(output)
-            hash_started = time.perf_counter()
-            output_sha = sha256_file(output)
+            output_size, output_sha = inspect_glb(output)
             hash_done = time.perf_counter()
+            smoke = validate_smoke_glb(output, smoke_sample) if smoke_sample is not None else None
             stats = dict(result["stats"])
             stats["glb"] = f"jobs/{job_id}/output.glb"
             report = {
                 "job_id": job_id, "request": request, "path": stats["glb"],
-                "size": output.stat().st_size, "sha256": output_sha,
+                "size": output_size, "sha256": output_sha,
+                "delivery_version": 2, "normalized_input_size": input_path.stat().st_size,
+                "commit_scope": "batch" if defer_commit else "job",
                 "timings": result["timings"], "stats": stats, "load_s": self.load_s,
                 "attention": self.model.info.get("fast_attention_backend"),
                 "gpu": GPU, "gpu_arch": GPU_ARCH, "python": CLOUD_PYTHON,
@@ -870,14 +1834,21 @@ class Sprint3DModel:
                 "enter_s": self.enter_s, "kernel_cache": self.kernel_cache,
                 "snapshot_capture_id": self.capture_id, "snapshot_warmup_s": self.snapshot_warmup_s,
                 "load_profile": self.load_profile,
+                "warmup_timings": self.warmup_timings,
+                "runtime_policy": {"optimize_request": OPTIMIZE_REQUEST,
+                                   "retain_allocator": RETAIN_ALLOCATOR,
+                                   "converted_cache": CONVERTED_CACHE,
+                                   "aux_gpu": AUX_GPU, "student_gpu": STUDENT_GPU, "prefetch_base": PREFETCH_BASE,
+                                   "share_naf": SHARE_NAF, "device_atlas": DEVICE_ATLAS,
+                                   "stream_overlap": STREAM_OVERLAP, "gpu_texture_pack": GPU_TEXTURE_PACK},
                 "experiment": {"mode": LOAD_MODE, "audit": LOAD_AUDIT, "memory_profile": PROFILE_MEMORY,
                                "cpu": RESOURCE_CPU, "memory_mib": RESOURCE_MEMORY},
                 "delivery_timings": {
                     "input_validation_sha256_s": validated - request_started,
-                    "volume_reload_s": reloaded - validated,
+                    "volume_reload_s": reloaded - validated if reload_volume else 0.0,
                     "input_prepare_s": started - reloaded,
-                    "glb_header_check_s": hash_started - pipeline_done,
-                    "glb_sha256_s": hash_done - hash_started,
+                    "glb_integrity_s": hash_done - pipeline_done,
+                    "artifact_copy_s": 0.0,
                 },
             }
             if PROFILE_MEMORY:
@@ -888,24 +1859,21 @@ class Sprint3DModel:
                 if not parity:
                     raise RuntimeError("missing upstream decoder input parity hashes")
                 report["parity_sha256"] = parity
-            copy_started = time.perf_counter()
-            dest.mkdir(parents=True, exist_ok=True)
-            shutil.copyfile(root / "input.png", dest / "input.png")
-            shutil.copyfile(output, dest / "output.glb")
+                if set(stage_trace) != set(PARITY_STAGES):
+                    raise RuntimeError("incomplete early-stage parity trace")
+                report["parity_stages"] = stage_trace
+            if smoke is not None:
+                report["smoke"] = smoke
             camera = camera_record(result, job_id, "input.png")
-            atomic_json(dest / "camera.json", camera)
-            copied = time.perf_counter()
-            artifacts.commit()
-            committed = time.perf_counter()
-            report["delivery_timings"].update(
-                artifact_copy_s=copied - copy_started,
-                artifact_commit_s=committed - copied,
-                remote_before_receipt_s=committed - request_started,
-            )
-            atomic_json(receipt, report)
-            artifacts.commit()
-            report["delivery_timings"]["receipt_publish_s"] = time.perf_counter() - committed
-            report["delivery_timings"]["remote_total_s"] = time.perf_counter() - request_started
+            atomic_json(stage / "camera.json", camera)
+            report["delivery_timings"]["remote_before_publish_s"] = time.perf_counter() - request_started
+            publish_started = time.perf_counter()
+            publish_job(stage, dest, report)
+            report["delivery_timings"]["directory_publish_s"] = time.perf_counter() - publish_started
+            if defer_commit:
+                report["_commit_started"] = request_started
+            else:
+                finish_job_commit([report], request_started)
             return report
 
     @modal.method()
@@ -927,25 +1895,21 @@ class Sprint3DModel:
             raise RuntimeError("no bundled Pixal3D sample within input limits")
         return samples
 
-    def _smoke_sample(self, sample, job_id, seed):
-        import trimesh
-
+    def _smoke_sample(self, sample, job_id, seed, *, reload_volume=True, defer_commit=False):
         print(f"smoke image: {sample.name}", flush=True)
-        result = self._generate(sample.read_bytes(), job_id, seed)
-        started = time.perf_counter()
-        mesh = trimesh.load(Path("/artifacts") / result["path"], force="mesh", process=False)
-        material = mesh.visual.material
-        assert 0 < len(mesh.faces) <= 1_010_000
-        assert material.baseColorTexture is not None and material.baseColorTexture.size == (4096, 4096)
-        assert material.metallicRoughnessTexture is not None
-        result["smoke"] = {"passed": True, "sample": sample.name, "faces": len(mesh.faces),
-                           "texture_size": list(material.baseColorTexture.size),
-                           "validation_s": time.perf_counter() - started}
-        if PROFILE_MEMORY:
+        result = self._generate(sample.read_bytes(), job_id, seed, reload_volume=reload_volume,
+                                defer_commit=defer_commit, smoke_sample=sample.name)
+        if PROFILE_MEMORY and "memory" in result:
             result["memory"]["after_glb_validation"] = memory_sample()
-        print(f"SMOKE_GLB_OK sample={sample.name} index={result['request_index']} "
-              f"faces={len(mesh.faces)} e2e={result['timings']['e2e_s']:.3f}s", flush=True)
+        if not defer_commit:
+            self._log_smoke(result)
         return result
+
+    @staticmethod
+    def _log_smoke(result):
+        smoke = result["smoke"]
+        print(f"SMOKE_GLB_OK sample={smoke['sample']} index={result['request_index']} "
+              f"faces={smoke['faces']} e2e={result['timings']['e2e_s']:.3f}s", flush=True)
 
     @modal.method()
     def smoke(self, job_id: str, seed: int = 0) -> dict:
@@ -961,13 +1925,33 @@ class Sprint3DModel:
         distinct = samples[1:varied + 1]
         print(f"BENCHMARK instance={self.instance_id} same={same} varied={len(distinct)} "
               f"available_distinct={len(samples)-1}", flush=True)
-        results = []
-        for i, sample in enumerate([samples[0]] * same + distinct):
-            result = self._smoke_sample(sample, f"{batch_id}_{i:02d}", seed)
-            result["benchmark_group"] = "cold" if i == 0 else ("same" if i < same else "varied")
-            results.append(result)
+        reload_started = time.perf_counter()
+        artifacts.reload()
+        reload_s = time.perf_counter() - reload_started
+        results, pending = [], []
+        try:
+            for i, sample in enumerate([samples[0]] * same + distinct):
+                result = self._smoke_sample(sample, f"{batch_id}_{i:02d}", seed,
+                                            reload_volume=False, defer_commit=True)
+                result["benchmark_group"] = "cold" if i == 0 else ("same" if i < same else "varied")
+                result["batch_reload_s"] = reload_s
+                results.append(result)
+                if "_commit_started" in result:
+                    pending.append(result)
+                if len(pending) >= 4:
+                    finish_job_commit(pending)
+                    pending.clear()
+            finish_job_commit(pending)
+        except Exception:
+            try:
+                finish_job_commit([r for r in pending if "_commit_started" in r])
+            except Exception as commit_error:
+                print("BATCH_RECOVERY_COMMIT_FAILED", str(commit_error)[:240], flush=True)
+            raise
+        for i, result in enumerate(results):
+            self._log_smoke(result)
             print(json.dumps({"benchmark_index": i, "group": result["benchmark_group"],
-                              "sample": sample.name, "timings": result["timings"],
+                              "sample": result["smoke"]["sample"], "timings": result["timings"],
                               "delivery": result["delivery_timings"]}), flush=True)
         return results
 
@@ -977,17 +1961,25 @@ def download_glb(chunks, temporary: Path, expected_size: int, expected_sha: str)
     started = time.perf_counter()
     digest = hashlib.sha256()
     size = 0
+    header = bytearray()
     hash_s = 0.0
     try:
         with temporary.open("wb") as f:
             for chunk in chunks:
+                if size + len(chunk) > expected_size:
+                    raise RuntimeError("downloaded GLB exceeds expected size")
+                if len(header) < 12:
+                    header.extend(chunk[:12 - len(header)])
                 f.write(chunk)
                 tick = time.perf_counter()
                 digest.update(chunk)
                 hash_s += time.perf_counter() - tick
                 size += len(chunk)
+            f.flush()
+            if os.fstat(f.fileno()).st_size != size:
+                raise RuntimeError("local GLB write length mismatch")
         downloaded = time.perf_counter()
-        verify_glb(temporary)
+        verify_glb_header(bytes(header), size)
         if size != expected_size or digest.hexdigest() != expected_sha:
             raise RuntimeError("downloaded GLB size or SHA-256 mismatch")
         checked = time.perf_counter()
@@ -999,11 +1991,31 @@ def download_glb(chunks, temporary: Path, expected_size: int, expected_sha: str)
 
 
 def download_result(result: dict, output: str, submitted: float) -> dict:
-    dest = Path(output) / result["job_id"]
+    job_id = validate_job_id(result["job_id"])
+    if result["path"] != f"jobs/{job_id}/output.glb":
+        raise ValueError("unexpected artifact path in result")
+    dest = Path(output) / job_id
     dest.mkdir(parents=True, exist_ok=True)
-    temporary = dest / "output.glb.part"
-    timings = download_glb(artifacts.read_file(result["path"]), temporary, result["size"], result["sha256"])
-    os.replace(temporary, dest / "output.glb")
+    target = dest / "output.glb"
+    expected = (result["size"], result["sha256"])
+    reuse_started = time.perf_counter()
+    reused = False
+    try:
+        if target.is_file() and target.stat().st_size == expected[0]:
+            reused = inspect_glb(target) == expected
+    except (OSError, ValueError, RuntimeError):
+        pass
+    if reused:
+        timings = {"download_s": 0.0, "sha256_stream_s": 0.0,
+                   "download_validation_s": time.perf_counter() - reuse_started, "local_reused": True}
+    else:
+        temporary = dest / f".output.{uuid.uuid4().hex}.glb.part"
+        try:
+            timings = download_glb(artifacts.read_file(result["path"]), temporary, *expected)
+            os.replace(temporary, target)
+        finally:
+            temporary.unlink(missing_ok=True)
+        timings["local_reused"] = False
     timings["submit_to_verified_s"] = time.perf_counter() - submitted
     result["local_timings"] = timings
     atomic_json(dest / "result.json", result)

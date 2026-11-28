@@ -153,9 +153,10 @@ samples. Each GLB is validated for face count, 4096 texture and PBR; local
 download verifies SHA-256. The summary explicitly records actual sample
 counts and instance IDs; a smaller sample set is not reported as ten.
 Each local result records input validation, volume reload, PNG normalization,
-pipeline stages, artifact hashing/copy/commit, receipt publication,
-download and local validation. Receipt publication time is measured after
-the remote receipt commit and therefore is available in the local result.
+pipeline stages, artifact integrity, publication/commit, download and local
+validation. Historical receipts retain the old separate hash/copy/two-commit
+timings; the new delivery v2 timings are described below. Post-commit duration
+is returned to the caller and written to its local receipt, not committed again.
 The per-result submit-to-verified timing in a batch includes the batch
 completion wait and earlier downloads, not independent single-job latency.
 
@@ -502,7 +503,7 @@ $env:PYTHONIOENCODING='utf-8'
 - `model-store` v2 holds immutable versions under `sprint3d/<manifest hash>`.
   First preparation verifies all weights; subsequent requests check the
   ready receipt and file sizes. Prepare before starting the GPU app.
-- One RTX PRO 6000 (SM120, 96 GB) per container, one request at a time; scale to three containers.
+- One RTX PRO 6000 (SM120, 96 GB) per container, one request at a time; default maximum one container.
   No Conda, background scheduler, or runtime model downloads.
 - Without `--image-path`, the smoke test uses an upstream bundled sample.
 - Completed GLBs, normalized inputs, camera metadata and result receipts are
@@ -537,10 +538,88 @@ reuse. Verify a new instance restores the same capture *within* a variant.
 | winning GPU mode | Repeat after passing 4H16G | 2H8G |
 
 Direct CUDA load does not assert GPUDirect Storage: host file pages and staging
-buffers may still exist. DINOv3 sharing and all student/MoGe/NAF loaders are
-unchanged to isolate the variable. GPU candidates reject any incomplete seven-model
-route; CPU baseline retains existing fallback. No changes to upstream inference,
-weights, sampler, GLB decimation, texture resolution or GPU model.
+buffers may still exist. GPU modes now also materialize the four pinned Student
+checkpoints directly on CUDA and construct LoRA layers on Meta. The original
+release parser, target-module/name validation, FP32 adapter dtype, target stride,
+sampling grids, and BF16 fold policy remain unchanged. Exact-layout student
+tensors are assigned rather than copied into randomly initialized parameters.
+The startup-only patches are removed before inference. The shared DINOv3
+backbone skips redundant self-comparison; distinct NAF models are still checked.
+GPU candidates reject incomplete seven-base/four-student routes; the CPU
+baseline retains its existing loader. Auxiliary GPU loading is now implemented; see the follow-up below.
+No changes to upstream inference, weights, sampler, GLB decimation, texture
+resolution or GPU model.
+
+**Further startup design (not yet run or deployed):** the previous CPU-based
+Student read took approximately 2.4--7.9 s in real trials and the four pinned
+files total about 5.2 GB. Direct assignment removes overwritten initialization,
+CPU-to-GPU copies after reading, and redundant target allocation where layout
+already matches. Do not treat those historical read times as a predicted speedup.
+The next operator should first verify the default GPU route on a single normal
+production smoke request, inspect all seven base and four student route logs,
+then verify decoder-input parity against the CPU baseline and cross-container
+snapshot restoration before claiming correctness or a latency gain.
+
+**Further runtime optimization (implemented, not tested/deployed):**
+
+- The GPU request adapter passes the exact preprocessed RGB image directly to
+  MoGe2, eliminating a lossless PNG encode/write/read/decode round trip.
+  It preserves the pinned upstream camera math, including dtype and FOV constants.
+- Normal GPU requests retain reusable CUDA allocator blocks rather than
+  unconditionally releasing them at every existing stage boundary and request
+  end. Trim if free VRAM is below 16 GiB or unused reserved memory exceeds
+  24 GiB; trim after any failure, for audit runs, and before Snapshot capture.
+  Request-scoped worker joining and Python GC remain. The 16/24 GiB values are
+  conservative initial choices for RTX PRO 6000, not measured optima.
+  Report actual allocated/reserved/peak-reserved bytes and trim counts.
+- Keep complete real-model Snapshot warmup. In-memory camera preparation also
+  applies to GPU warmup, and the receipt now records all warmup stages. Skipping
+  GLB export alone would remove only a small measured fraction of initialization,
+  and skipping other stages could move the cost into the first restored request.
+- Student audit now verifies the original checkpoint bytes and bound LoRA
+  parameters before the existing fold operation, in addition to decoder hashes.
+
+The new allocator/preprocessing path is local to the Modal adapter. It relies on
+the pinned Sprint3D request lifecycle and single-input containers. The original
+source, native kernels, CUDA image recipe and cache fingerprint inputs are
+unchanged. Both request optimizations can be disabled for investigation.
+For a short deployment acceptance run (one image per round, two rounds):
+
+    .venv/Scripts/python.exe scripts/benchmark_loaders.py --mode gpu --deploy --same 1 --varied 0
+
+Add --legacy-request to restore the original PNG and cleanup path, or
+--no-retain-allocator to isolate the in-memory camera improvement. Run a
+matching CPU-reference audit when establishing numerical parity. No GPU test
+results for these changes have been collected yet.
+
+**Optional immutable converted checkpoint cache (implemented, disabled by
+default).** An explicit CPU-reference build converts pinned originals to the
+constructor's exact target dtype, preserving byte values and target-layout
+metadata. Only store checkpoints with a reduction of at least 128 MiB AND 10%.
+Artifacts live in the existing writable sprint3d-artifacts Volume v2 under
+converted-weights/<identity>/<sha256>.safetensors. Identity includes original
+checkpoint/config hashes, release, Pixal3D commit, Torch version and tensor
+layout signature. Verify original source hashes and serialized tensor bytes
+before publishing data, then publish the receipt in a separate commit. The
+reader rejects missing/invalid metadata, size, keys, shape and dtype and falls
+back to originals; reconstruct non-contiguous layouts as required. Normal
+reads trust the verified immutable receipt instead of hashing multi-GiB files
+again; audit reads also hash the payload and compare every tensor with the
+original CPU reference. This is not quantization or a guarantee of GPUDirect
+Storage. Build/read mode is experimental and off in normal deployments.
+The one-time builder may require substantial host memory and temporary
+storage; do not run it in the critical startup path.
+
+To build and later read in the same App (operator only, not run during design):
+
+    .venv/Scripts/python.exe scripts/benchmark_loaders.py --mode fast --deploy --converted-cache build --same 1 --varied 0
+    .venv/Scripts/python.exe scripts/benchmark_loaders.py --mode gpu --deploy --converted-cache read --audit --reference $auditBaseline --same 1 --varied 0
+
+A read experiment requires at least one actual cache hit and no loader fallback;
+otherwise do not claim benefit. After the audit, compare normal performance
+with --converted-cache off versus read. Do not enable this cache by default
+until measured startup benefit justifies the storage and publication cost.
+Use --restore-default to roll back to the last CPU-reference fast configuration.
 
 ### Execution handoff (PC2, PowerShell)
 
@@ -606,3 +685,330 @@ No automatic promotion or rollback is hidden in the runner. The rollback
 command explicitly deploys the previously validated fast CPU route; a later
 ordinary deployment selects the source default again. Do not claim measured
 speedup or bitwise parity until the corresponding GPU evidence is collected.
+
+
+### Auxiliary startup and bounded prefetch follow-up (code only)
+
+The new GPU path defaults to direct device-map loading for pinned DINOv3 and
+RMBG through the existing Transformers loaders, without dtype overrides,
+quantization, auto-sharding or changing their model architecture. MoGe2 uses
+its pinned checkpoint config and Meta constructor with the DINOv2 drop-path
+scalar schedule kept on CPU. It then binds CUDA tensors with exact target
+dtype, stride, key and shape checks. Unsupported auxiliary loading falls
+back to its original loader, with the actual route logged; CUDA OOM is not
+silently suppressed. Auxiliary loading is not yet numerically or performance
+validated. Disable it with --legacy-aux / SPRINT3D_AUX_GPU=0.
+
+Two more candidates are explicit opt-ins until GPU acceptance:
+
+- --prefetch-base / SPRINT3D_PREFETCH_BASE=1: read at most one next checkpoint
+  from the pinned pipeline order on a single worker and dedicated CUDA stream.
+  CPU Meta construction and current checkpoint conversion can overlap with
+  the next read. Wait for the transfer stream and record returned tensors on
+  the consumer stream before use. Check free VRAM against file size plus
+  16 GiB, otherwise use synchronous loading. Join the worker before capture.
+  Disable for the CPU reference, audit, gpu_stream and converted cache modes.
+  Reports count actual prefetch hits; a cache miss or disabled prefetch is
+  not a measured benefit.
+- --share-naf / SPRINT3D_SHARE_NAF=1: share the one frozen NAF loaded from the
+  pinned local release on the same device, while keeping all extractor
+  configurations distinct. Install the guide encoder hook exactly once per
+  encoder object per request, and restore it at exit, including entry failure.
+  NAF has a small checkpoint; the potential benefit is mostly avoiding
+  repeated module construction. Shared mutable state and guide-cache
+  correctness still require actual multi-image regression.
+
+Neither candidate creates a new Modal App or modifies original weights.
+Use the same rolling deployment commands, adding one of the flags at a time
+if debugging is needed. For fast first acceptance, run the default gpu mode
+on one real sample; inspect all base/student/auxiliary route logs. Then try
+the two opt-in flags together if the default succeeds, and check independent
+snapshot restoration, memory headroom, and source/decoder parity against the
+CPU reference. A direct loader fallback must not be counted as a direct-load
+speedup. Full Snapshot warmup remains enabled. No test or deployment was
+performed in this design round.
+
+
+### GLB delivery v2 (implemented, not yet deployed or tested)
+
+The original adapter generated a complete GLB and normalized PNG on local
+scratch, read the GLB to hash it, copied both files to the Volume, then
+committed the assets and the result receipt separately. The new path writes
+final files directly into /artifacts/.staging/<job_id>, keeping intermediate
+preprocessing and audit scratch local. The existing GLB exporter still writes
+its partial file and renames it on close. A single sequential read checks
+GLB header, exact length and SHA-256. Smoke requests also validate mesh face
+count, 4096x4096 base color and metallic-roughness material before publishing.
+A closed input, GLB, camera metadata and result.json are promoted together
+by same-Volume directory rename to the unchanged jobs/<job_id> path.
+
+- Normal generate/smoke: one explicit commit after publication.
+- Serial benchmark: one reload at batch entry; commit at most four complete
+  new job directories together. A 16-new-image benchmark uses four explicit
+  commits instead of 32 and one explicit reload instead of 16. A batch
+  failure attempts to persist earlier completed jobs and still raises.
+- Retry: verify request identity and actual GLB length/SHA-256 before returning
+  a previous receipt. New receipts also check normalized input length and
+  camera metadata. If a complete receipt survived in .staging, verify it and
+  publish without inference. Only incomplete private scratch for the same
+  job ID is cleaned; an ambiguous/incomplete public directory is preserved
+  and rejected for explicit investigation. Existing v1 job paths and GLB
+  receipts remain readable. The same job ID must never be submitted
+  concurrently, including during rolling deployment.
+- Local download: use a unique partial file, stream header/length/SHA-256,
+  atomically replace only after validation, and skip the network if an
+  existing local GLB independently matches the exact receipt. The loader
+  benchmark uses four concurrent downloads by default (1..8 configurable).
+
+Modal documents that successful commit persists closed writes and reload
+refreshes a mounted view; background commits may occur independently:
+https://modal.com/docs/guide/volumes
+The directory promotion is a local filesystem publication boundary, not
+a documented distributed multi-file transaction. A consumer must require a
+valid receipt and verify actual files, not assume any visible directory is
+complete. The code does not claim exactly-once behavior for concurrent
+same-ID writers or automatic repair of a partially visible public directory.
+No new CPU worker, storage service, queue or background commit thread.
+
+Delivery v2 records glb_integrity_s (combined header/length/hash),
+artifact_copy_s=0 (no post-generation copy), directory_publish_s and
+artifact_commit_s in the returned receipt. In a benchmark, the commit time is
+shared by all members of that microbatch, and remote_total_s includes each
+member's wait for the group commit. Do not sum shared commit durations.
+Post-publication timings cannot be stored in the Volume receipt without a
+second commit, so cached receipts may lack them. Direct mounted writes and
+reads may be slower than local scratch depending on Volume caching; reduced
+copy/commit counts are structural improvements, not measured wall-time gains.
+
+Next acceptance: exercise direct Volume write, directory rename, commit and
+read in a real v2 mount; inject exit before rename, after rename and during
+commit; retry same input/seed and reject mismatches; verify all three payloads
+and download SHA-256. Compare single-request and 4-image/16-image delivery
+wall time against the previous two-commit release, and verify that the
+existing single-container and GPU snapshot behavior is unchanged.
+
+
+### Mesh and texture critical path (code only, not tested/deployed)
+
+The 16 existing outputs/benchmark-20261128 receipts show median e2e 7.568 s,
+to_glb 3.8705 s, mesh worker 2.9604 s, texture overlap window 3.4237 s,
+texture rollout 2.5939 s, bake/finalize 0.4257 s (finalize 0.371 s),
+and export 0.2457 s. Texture stage timings previously included device-wide
+waits for unrelated mesh work, so they are not isolated GPU kernel durations.
+
+A separate small runtime adapter, modal_mesh.py, installs request-scoped
+hooks only on the optimized GPU path. The pinned src/native code and
+kernel seed inputs are unchanged. No change to decimation, remeshing,
+sampling, atlas parameters, resolution, PBR materials or PNG encoder.
+
+- SPRINT3D_DEVICE_ATLAS=1 (default): retain vertices, face indices and the
+  identity vertex map on GPU instead of copying them to CPU and back.
+  Eliminate unused chart-vertex gather, chart offsets and duplicate read.
+  The tiled CPU atlas fallback still uses the original geometry function.
+  Native geometry and final producer/consumer synchronization are retained.
+  Revert with --legacy-atlas.
+- SPRINT3D_STREAM_OVERLAP=1 (opt-in): replace the global stage fences for
+  tex_condition, tex_rollout and tex_decode with waits on the current
+  stream. Explicitly order the texture side stream after its producer and
+  hand results back with a CUDA event; retain the final full-device fence
+  and mesh worker join before bake. The existing native mesh stream
+  behavior is not changed. Stage wall times under the two policies are
+  not directly comparable; compare end-to-end and overlap window instead.
+- SPRINT3D_GPU_TEXTURE_PACK=1 (opt-in): perform the existing FP32 multiply,
+  clip and truncation on CUDA before copying uint8 maps to the host.
+  For four 4096-square float32 maps totaling six channels, the map data
+  transfer is 96 MiB rather than 384 MiB, excluding other geometry data.
+  The original CPU map conversion remains the fallback for other dtypes.
+  Audit mode compares each of the four maps byte-for-byte against the
+  actual CPU reference conversion (including non-finite behavior).
+  The CPU reference/audit path incurs additional transfers and must not be
+  used as a performance measurement.
+
+For acceptance after the default GPU loader is validated, use the existing
+benchmark runner with --mode gpu --deploy --same 1 --varied 2; compare
+--legacy-atlas against the default. Then enable --stream-overlap and
+--gpu-texture-pack individually (and jointly only after acceptance).
+For correctness, use --audit --reference $auditBaseline with the
+candidate switches. Reports enforce actual routes and map byte audit,
+and retain decoder hashes and smoke validation. Inspect output mesh
+geometry/UVs and decoded PBR textures in the final GLB before promotion;
+do not infer mesh byte equality solely from decoder-input hashes.
+The optional paths default off because native stream concurrency and
+GPU/CPU byte equivalence have not yet been demonstrated on the real GPU.
+No measured speedup or real GPU acceptance is claimed for this round.
+
+
+## Consolidated release acceptance (handoff, code only)
+
+Entry point: scripts/acceptance.py. Do not run every historical loader
+combination. Default is local preflight, with no remote calls:
+
+    .venv/Scripts/python.exe scripts/acceptance.py --stage preflight
+
+For the real Volume v2 gate, use the existing ephemeral prepare App (CPU only),
+with isolated /artifacts/.acceptance/accept_<uuid> fixtures:
+
+    .venv/Scripts/python.exe scripts/acceptance.py --stage volume --hard-faults
+
+This checks closed-file rename, grouped commit, fresh single-use container
+reads, SDK streaming SHA, staged recovery, mismatched ID refusal, and
+preservation of ambiguous public directories. The opt-in hard faults terminate
+the isolated worker after a committed staged receipt and after rename/before
+the next explicit commit, then inspect whichever complete view is durable.
+Platform retry/cancellation and background commit timing are not assumed.
+Synthetic fixture GLBs exercise the delivery protocol only. Real GLB parsing
+and 4K PBR checks are done in GPU stages. The local adapter regression injects
+an exception from commit; that is NOT a controlled hard kill during the
+actual Volume commit RPC. Such a specific in-flight failure remains a
+separate fault-injection item. Failed fixtures are preserved under their
+unique acceptance namespace; successful fixtures are cleaned.
+
+After reserving an exclusive maintenance window and confirming the currently
+deployed commit, run:
+
+    .venv/Scripts/python.exe scripts/acceptance.py --stage all --hard-faults --allow-rollout --rollback-commit b1bd49e
+
+The b1bd49e value is the last deployment observed during design, not an
+assertion that production has not changed since. Replace it if the operator
+has since deployed a different commit. No new GPU App, no downloads of
+pinned weights, no native rebuild. One 4H16G RTX PRO 6000, 60 s scale-down.
+
+| Phase | Mode | Requests | Purpose |
+| --- | --- | ---: | --- |
+| 01_reference_audit | fast, CPU reference | 4 | Three same-input repeats and one distinct input; early stage and decoder hashes |
+| 02_candidate_audit | gpu, base only | 4 | Exact base weight audit; original Student, auxiliary and request paths |
+| 03_reference_perf | fast, no audit | 4 | Same-build baseline; 3 repeats + 1 different input |
+| 04_candidate_perf | gpu, no audit | 5 | Same 4 inputs, then 1 after >60 s idle; verify same capture/new instance |
+
+Total 17 real inference requests, excluding deployment warmup and two
+idempotence RPCs (no regeneration expected). Audit runs do not count as
+performance measurements. CPU-reference and GPU candidate both use delivery
+v2; they do not isolate old versus new delivery wall time. Historical v1
+results are context only. Record actual commits, reloads, and download
+verification rather than inferring wall-time gains from operation counts.
+
+Acceptance gates:
+- Local adapter tests and all configuration imports pass; original native
+  recipe/cache fingerprint is unchanged. Require seven base routes and
+  successful exact audits; core uses original Student and auxiliary paths.
+  Explicit GPU Student/auxiliary candidates require actual direct routes
+  (a fallback is not counted as accepted optimization).
+- Original 1,000,000 face target, accepted actual triangle count 1..1,010,000,
+  4096-square base color AND metallic-roughness, FA2, original decoder hashes.
+  Local independent GLB parser checks chunk/offset/accessor and both embedded
+  texture dimensions. It fingerprints position, normal, UV, indices and
+  encoded PBR payloads. Different final geometry/encoded PNG fingerprints
+  halt with review_required, not an automatic quality regression claim:
+  GPU topology may be nondeterministic and encoded PNG differences may
+  preserve pixels. Inspect both GLBs, decoded texture pixels and geometric
+  equivalence before making a manual promotion decision. No silent bypass.
+- Each new benchmark job uses delivery v2, zero post-generation copies,
+  no per-job reload, one shared explicit commit for each group of <=4.
+  Downloaded bytes/length/SHA match. Same job and seed return original
+  artifact; changed seed must fail.
+- For the final performance run, require distinct instance IDs with the
+  same capture ID after the idle interval. Repeated captures are NOT
+  successful snapshot reuse. If an idle container is still alive, repeat
+  just the restore phase with a longer idle interval.
+- Initial conservative review thresholds (operator can tune before the
+  run): GPU allocated/reserved peak <=80 GiB; no more than 5% regression
+  in median matched pipeline wall time and 10% in recorded load duration.
+  CPU RSS/PSS/cgroup/native minute metrics are reported separately, not
+  treated as the 16 GiB reservation or exact billing. Missing native
+  telemetry is not zero and does not prove a cost reduction.
+- Default behavior on success or normal failure is to roll back to the
+  exact operator-confirmed previous Git commit using a detached worktree.
+  This preserves the uncommitted candidate files. --keep-candidate retains
+  the exact profiled candidate only if all gates pass. An interrupted run
+  requires manual verification that remote work stopped before rollback.
+  A rollback deployment failure is explicitly reported. A restored source
+  commit is not a new GPU inference verification. The production default
+  without profiling is a different runtime policy and needs a final
+  smoke/restore check if selected for promotion.
+
+Optional candidates: once the core acceptance has passed, the same
+CPU reference phases can be reused without re-running them:
+
+    .venv/Scripts/python.exe scripts/acceptance.py --stage gpu --allow-rollout --rollback-commit b1bd49e --advanced --reference-run outputs/acceptance/<completed-core-directory>
+
+This audits NAF sharing, texture stream overlap and all four GPU texture
+maps, then also enables bounded checkpoint prefetch in the normal
+performance phase. If a gate fails, isolate only the affected switch
+using scripts/benchmark_loaders.py. Source fingerprints must match before
+reusing reference reports. Converted checkpoint build/read, gpu_stream,
+and 2H8G are separate optional experiments; do not promote or execute
+them as part of the default gate. Existing explicit flags remain available.
+
+Every run writes outputs/acceptance/accept-<id>/acceptance.json, per-phase
+execution logs, raw benchmark report.json, downloaded GLBs and quality.json.
+A one-round reference pass has snapshot_required=false; it is not a
+snapshot acceptance pass. Only the complete requested scope is reported
+as passed. All code in this section is unexecuted at design handoff.
+
+
+## hr_tokens parity investigation (code-only handoff)
+
+The previous GPU audit failed at hr_tokens, before texture/mesh delivery.
+Its candidate raw receipts were not retained. Do not infer a specific model
+or kernel regression from that report alone. Core defaults now isolate GPU
+base checkpoint materialization: Student/LoRA, auxiliary model loading,
+in-memory request preparation and GPU atlas are opt-in. The Volume v2
+delivery path is unchanged. The older default descriptions above describe
+historical experiments, not the new isolated default.
+
+Audit requests now fingerprint prepared pixels, camera, structure
+conditioning/noise/rollout/support, coarse conditioning/noise/latent,
+raw upsampled coordinates and selected fine support. Coordinate receipts
+include both ordered and sorted hashes. Audit instrumentation copies
+intermediates to CPU and may affect allocation/timing; never use it as a
+performance result. Warmup and ordinary requests do not use the trace.
+All raw round receipts are saved before parity gates, including on failure;
+report.json records parity_failure.first_stage_difference. Strict parity
+gates remain in place. The old reference reports lack the trace; regenerate
+the CPU reference, with three repeats to detect reference nondeterminism.
+
+Only in the operator-approved maintenance window, first run:
+
+    .venv/Scripts/python.exe scripts/acceptance.py --stage preflight
+
+Then run the isolated core acceptance with the confirmed rollback commit:
+
+    .venv/Scripts/python.exe scripts/acceptance.py --stage gpu --allow-rollout --rollback-commit <verified-commit>
+
+If the base audit passes and before a cumulative candidate, run separate
+benchmark_loaders.py --deploy --mode gpu --audit --rounds 1 --same 3
+--varied 1 --reference <new-fast-audit-report.json> arms, adding exactly one
+of --gpu-students, --gpu-aux, or --optimized-request to each arm. These
+commands roll the existing App and do not automatically roll back; confirm
+idle status and restore the known deployed revision after each experiment.
+Only after each passes combine switches; atlas/stream/texture flags require
+--optimized-request. Do not promote a candidate on a missing trace, failed
+repeatability, or any source/decoder parity mismatch. If reference and
+candidate match through coarse latent but raw upsample coordinates differ,
+investigate the shape decoder's sparse kernel/cache/algorithm selection.
+If they differ earlier, investigate that stage first. Do not change TF32,
+seed handling, support sorting, or acceptance thresholds to hide a failure.
+No new GPU, deployment, or performance measurements were executed for this
+handoff.
+
+
+### Independent GPU parameter storage (follow-up candidate)
+
+GPU and gpu_stream still read checkpoints directly on CUDA, but now copy
+each tensor into an independent torch.empty_strided allocation, even
+when dtype/stride already match. This matches the reference's independent
+parameter storage more closely and avoids retaining checkpoint views.
+The conversion counter still counts dtype/stride changes only.
+The explicit audit also rejects nonzero storage offsets or nonempty
+CUDA tensors not aligned to 256 bytes. GPU Student and MoGe opt-in
+paths likewise materialize independent allocations. No source model
+math, sparse coordinate ordering, precision or GLB delivery is changed.
+
+This is a defensive fix for a previously unchecked storage/layout
+difference, not a proven root cause of hr_tokens. Extra GPU copies may
+affect startup time and peak memory; measure both during acceptance.
+GPU stream mode bounds temporary checkpoint residency if whole-file
+loading exceeds memory headroom. Run the isolated reference/candidate
+audit before enabling any additional optimization. Local upstream
+submodules are not initialized; native sparse kernel internals were
+not inspected or modified. No GPU tests were run in this follow-up.

@@ -94,6 +94,98 @@ class ModalAdapterTests(unittest.TestCase):
                 m.download_glb([raw], p, len(raw), "0" * 64)
             self.assertFalse(p.exists())
 
+    def test_delivery_staging_recovery_and_no_overwrite(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            stage = root / ".staging" / "job123"
+            dest = root / "jobs" / "job123"
+            dest.parent.mkdir()
+            raw = struct.pack("<4sII", b"glTF", 2, 16) + b"test"
+            request = {"input_sha256": "input", "seed": 0, "release": m.RELEASE}
+            camera = {"camera_angle_x": 1.0, "distance": 2.0, "mesh_scale": 1.0}
+            report = {"job_id": "job123", "request": request, "path": "jobs/job123/output.glb",
+                      "size": len(raw), "sha256": hashlib.sha256(raw).hexdigest(), "delivery_version": 2,
+                      "normalized_input_size": 3, "stats": {"camera": camera, "prepared_size": [1, 1]}}
+            with m.artifact_stage(stage):
+                (stage / "output.glb").write_bytes(raw)
+                (stage / "input.png").write_bytes(b"png")
+                m.atomic_json(stage / "camera.json", {"object_id": "job123", "image": "input.png",
+                                                      "camera": camera, "prepared_size": [1, 1]})
+                m.atomic_json(stage / "result.json", report)
+            self.assertFalse(dest.exists())
+            self.assertEqual(m.existing_job(stage, request), report)
+            m.publish_job(stage, dest, report)
+            self.assertFalse(stage.exists())
+            self.assertEqual(m.existing_job(dest, request), report)
+            with self.assertRaisesRegex(ValueError, "different request"):
+                m.existing_job(dest, dict(request, seed=1))
+            (dest / "output.glb").write_bytes(raw[:-1] + b"x")
+            with self.assertRaisesRegex(RuntimeError, "does not match"):
+                m.existing_job(dest, request)
+            with m.artifact_stage(stage):
+                with self.assertRaisesRegex(RuntimeError, "refusing to replace"):
+                    m.publish_job(stage, dest, report)
+            self.assertEqual((dest / "output.glb").read_bytes(), raw[:-1] + b"x")
+
+    def test_delivery_partial_cleanup_and_legacy_read(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            stage = root / ".staging" / "job"
+            with self.assertRaisesRegex(RuntimeError, "injected"):
+                with m.artifact_stage(stage):
+                    (stage / "output.partial.glb").write_bytes(b"partial")
+                    raise RuntimeError("injected")
+            self.assertFalse(stage.exists())
+            dest = root / "jobs" / "job"
+            dest.mkdir(parents=True)
+            with self.assertRaisesRegex(RuntimeError, "incomplete existing job"):
+                m.existing_job(dest, {})
+            raw = struct.pack("<4sII", b"glTF", 2, 16) + b"test"
+            (dest / "output.glb").write_bytes(raw)
+            report = {"job_id": "job", "request": {}, "path": "jobs/job/output.glb",
+                      "size": len(raw), "sha256": hashlib.sha256(raw).hexdigest()}
+            m.atomic_json(dest / "result.json", report)
+            self.assertEqual(m.existing_job(dest, {}), report)
+
+    def test_delivery_commit_is_shared_and_failure_does_not_ack(self):
+        from unittest.mock import Mock
+        volume = Mock()
+        rows = [{"delivery_timings": {}, "_commit_started": 1.0} for _ in range(4)]
+        with patch.object(m, "artifacts", volume):
+            volume.commit.side_effect = RuntimeError("injected")
+            with self.assertRaisesRegex(RuntimeError, "injected"):
+                m.finish_job_commit(rows)
+            self.assertTrue(all("_commit_started" in row for row in rows))
+            self.assertTrue(all("artifact_commit_s" not in row["delivery_timings"] for row in rows))
+            volume.commit.reset_mock(side_effect=True)
+            m.finish_job_commit(rows)
+            volume.commit.assert_called_once_with()
+            self.assertTrue(all("_commit_started" not in row for row in rows))
+            self.assertEqual(len({row["delivery_timings"]["artifact_commit_s"] for row in rows}), 1)
+
+    def test_delivery_reuses_verified_local_file(self):
+        from unittest.mock import Mock
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            job = root / "job"
+            job.mkdir()
+            raw = struct.pack("<4sII", b"glTF", 2, 16) + b"test"
+            target = job / "output.glb"
+            target.write_bytes(raw)
+            report = {"job_id": "job", "path": "jobs/job/output.glb", "size": len(raw),
+                      "sha256": hashlib.sha256(raw).hexdigest()}
+            volume = Mock()
+            with patch.object(m, "artifacts", volume):
+                reused = m.download_result(dict(report), str(root), 0)
+                self.assertTrue(reused["local_timings"]["local_reused"])
+                volume.read_file.assert_not_called()
+                target.write_bytes(raw[:-1] + b"x")
+                volume.read_file.return_value = iter([raw[:7], raw[7:]])
+                fetched = m.download_result(dict(report), str(root), 0)
+                self.assertFalse(fetched["local_timings"]["local_reused"])
+                self.assertEqual(target.read_bytes(), raw)
+                self.assertFalse(list(job.glob("*.part")))
+
     def test_weight_receipt(self):
         with tempfile.TemporaryDirectory() as d:
             root = Path(d)
@@ -222,7 +314,12 @@ class LoaderExperimentTests(unittest.TestCase):
                     safetensors.safe_open.reset_mock()
                     state, converted = m.materialize_checkpoint("weights.safetensors", expected, mode)
                     self.assertEqual(converted, 1)
-                    self.assertIs(state["a"], raw["a"])
+                    if mode == "fast":
+                        self.assertIs(state["a"], raw["a"])
+                    else:
+                        self.assertIsNot(state["a"], raw["a"])
+                        state["a"].copy_.assert_called_once_with(raw["a"])
+                        self.assertEqual(state["a"].stride(), expected["a"].stride())
                     self.assertEqual(state["b"].dtype, "fp32")
                     self.assertEqual(state["b"].stride(), (1, 2))
                     state["b"].copy_.assert_called_once_with(raw["b"])
@@ -259,11 +356,26 @@ class LoaderExperimentTests(unittest.TestCase):
             parity_check(row, dict(row, stats={"source_faces": 101}), False)
         self.assertEqual(summarize([row])["observed_memory_max_bytes"]["rss_peak_bytes"], 20)
 
+    def test_early_stage_parity(self):
+        from scripts.benchmark_loaders import EARLY_STAGE_ORDER, first_stage_difference, parity_check
+        stages = {key: {"sha256": key} for key in EARLY_STAGE_ORDER}
+        base = {"stats": {"hr_tokens": 33154}, "parity_sha256": {"fine": "a"},
+                "parity_stages": stages}
+        candidate = dict(base, parity_stages={**stages, "lr_rollout_s": {"sha256": "different"}})
+        self.assertIsNone(first_stage_difference(base, base))
+        self.assertEqual(first_stage_difference(base, candidate)["stage"], "lr_rollout_s")
+        with self.assertRaisesRegex(RuntimeError, "early stage parity differs: lr_rollout_s"):
+            parity_check(base, candidate, True)
+
     def test_production_defaults_and_cache_seed(self):
         self.assertEqual(m.LOAD_MODE, "gpu")
         self.assertEqual((m.RESOURCE_CPU, m.RESOURCE_MEMORY), (4, 16384))
         self.assertFalse(m.LOAD_AUDIT)
         self.assertFalse(m.PROFILE_MEMORY)
+        self.assertFalse(m.AUX_GPU)
+        self.assertFalse(m.STUDENT_GPU)
+        self.assertFalse(m.OPTIMIZE_REQUEST)
+        self.assertFalse(m.DEVICE_ATLAS)
         self.assertEqual(m.selected_kernel_seed(), m.KERNEL_CACHE_SEED)
 
 
