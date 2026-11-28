@@ -27,13 +27,13 @@ describe("Cloudflare HF proxy", () => {
     expect(route(new URL(site + index.replace("/sprint3d/jobs", "/sprint3d/trials/modal-sprint3d-trial-delivery-c4da3b02fbff/jobs")))?.kind).toBe("index");
     expect(route(new URL(site + tree + "&cursor=next"))?.kind).toBe("tree");
   });
-  it("strips user credentials, caches only public metadata", async () => {
+  it("strips user credentials and keeps live listings uncached", async () => {
     const f = vi.fn(async (_url: string, _init: RequestInit) => new Response("[]", { headers: {
       "Content-Type": "application/json", "Set-Cookie": "x=y", Link: '<https://huggingface.co/next>; rel="next"'
     }}));
     const r = await proxy(request(tree, { headers: { Authorization: "Bearer private", Cookie: "x=y" }}), f as unknown as typeof fetch);
     expect(r.status).toBe(200);
-    expect(r.headers.get("Cache-Control")).toContain("s-maxage=15");
+    expect(r.headers.get("Cache-Control")).toBe("no-store");
     expect(r.headers.get("Set-Cookie")).toBeNull();
     const h = new Headers(f.mock.calls[0][1].headers);
     expect(h.has("Authorization")).toBe(false);

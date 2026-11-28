@@ -12,7 +12,7 @@ The optional cloud deployment retains its existing Cloudflare Worker.
     npm run dev
 
 Windows: start.bat. Linux/macOS: sh start.sh.
-Both scripts invoke Vite directly on 127.0.0.1:5173 with a strict port.
+Both scripts invoke Vite directly on 127.0.0.1:15173 with a strict port.
 Only Node.js and npm dependencies are needed. No uv or Python at startup.
 
 Default public bucket: seachen/modal-vllm-sglang-assets.
@@ -39,7 +39,7 @@ is based on jobs/*.json, not on files under assets/sha256. Job identity is
 separate from SHA-256 content identity. Re-selecting an already visible content
 hash reuses the model. Local startup automatically selects the latest published
 job once; an explicit share link takes precedence. Cloud startup remains
-metadata-only. Trial directories are a separate scope.
+metadata-only. The default collection merges production and all discovered trial job indexes; the scope filter remains available. Only the selected model is downloaded.
 Only the selected job's JSON and GLB are fetched. Large lists show 60 entries
 at a time; no GLB prefetch, thumbnail generation or per-card WebGL contexts.
 
@@ -59,7 +59,7 @@ are blocked.
 Meshopt decoding is available; Draco and KTX2 derivative support are deferred
 until a real compression experiment. No production delivery protocol changes.
 
-Real-time updates are optional and off by default. The SSE stream filters job
+Real-time updates are enabled by default and can be disabled. The SSE stream filters job
 index changes, coalesces refreshes, remembers HF's cursor in memory, and re-lists
 after each ready event. Cursor reset discards the stale cursor and triggers a
 fresh listing. An unavailable connection retries with bounded exponential
@@ -89,7 +89,7 @@ by this implementation. No Modal redeploy is required.
    no real GPU inference, HF writes or real assets are needed. Keep the browser
    failure screenshot/trace if any checks fail. Chromium software rendering
    checks functionality, not real GPU performance.
-3. Run npm run dev and open http://127.0.0.1:5173 in a hardware-accelerated browser.
+3. Run npm run dev and open http://127.0.0.1:15173 in a hardware-accelerated browser.
    Inspect DevTools Network and verify the real public bucket tree endpoint,
    pagination Link visibility, uploadedAt, job index GET, redirects/CORS, exact
    GLB size, WebGL first frame and texture quality. No GLB requests on ordinary
@@ -152,7 +152,7 @@ are surfaced instead of intentionally presenting a textureless success.
 ### Next-round real Ego Lite acceptance
 
 1. Start the updated dev server with start.bat (or sh start.sh) after checking
-   that port 5173 is free or restarting only the old Gallery dev server.
+   that port 15173 is free or restarting only the old Gallery dev server.
    Read the installed ego-browser skill and usage guide before opening the page.
    Use the same existing task space when continuing earlier Ego Lite work.
 2. Open the production collection and record initial list time, count and zero
@@ -210,7 +210,7 @@ receipts and the direct original-download fallback remain unchanged.
 
 The proxy permits only public Sprint3D job indexes, SHA-256 GLB assets, the
 required tree listing endpoints and bucket event stream. It does not forward
-user credentials. Response caching is 15 seconds for listings, one day for
+user credentials. Response caching is disabled for live listings, one day for
 published immutable receipts, one year for content-addressed GLBs; errors,
 partial responses and SSE are not cached. Cache eviction remains possible.
 Cloudflare origin access and HIT/MISS must be measured after deployment.

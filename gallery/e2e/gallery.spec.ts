@@ -53,12 +53,13 @@ async function mockBucket(page: Page, options: { bad?: string; delay?: string } 
 test("auto-select latest, pagination, rendering, mode switches and same-SHA reuse", async ({ page }) => {
   const requests = await mockBucket(page);
   await page.goto("/");
-  await expect(page.locator("#count")).toHaveText("3 / 3 件");
+  await expect(page.locator("#count")).toHaveText("4 / 4 件");
+  await expect(page.locator("#scope")).toHaveValue("all");
   await expect(page.locator("#overlay")).toBeHidden();
   await expect(page.locator("#original")).toHaveAttribute("href", jobs[2].url);
   expect(requests).toEqual([jobs[2].url]);
   await page.locator("#search").fill("job-a");
-  await expect(page.locator("#count")).toHaveText("1 / 3 件");
+  await expect(page.locator("#count")).toHaveText("1 / 4 件");
   await page.getByRole("button", { name: /job-a/ }).click();
   await expect(page.locator("#overlay")).toBeHidden();
   await expect(page.locator("#metadata")).toContainText("三角面数");
@@ -86,6 +87,18 @@ test("auto-select latest, pagination, rendering, mode switches and same-SHA reus
   await expect(page.locator("#viewport canvas")).toHaveCount(1);
 });
 
+test("all collection retains filter when choosing a trial model", async ({ page }) => {
+  await mockBucket(page);
+  await page.goto("/#job=job-a");
+  await expect(page.locator("#count")).toHaveText("4 / 4 件");
+  await page.locator('[data-job="trial-a"]').click();
+  await expect(page.locator("#scope")).toHaveValue("all");
+  await expect(page.locator("#overlay")).toBeHidden();
+  await expect(page.locator("#original")).toHaveAttribute("href", asset("trial-a", TRIAL).url);
+  await page.locator("#scope").selectOption("sprint3d");
+  await expect(page.locator("#count")).toHaveText("3 / 3 件");
+});
+
 test("trial share link selects only the trial namespace", async ({ page }) => {
   const requests = await mockBucket(page);
   await page.goto("/#scope=" + encodeURIComponent(TRIAL) + "&job=trial-a");
@@ -107,7 +120,7 @@ test("invalid index blocks model fetching and original link", async ({ page }) =
 test("rapid switching does not allow an older GLB to replace the current model", async ({ page }) => {
   const requests = await mockBucket(page, { delay: SHA });
   await page.goto("/#job=job-a");
-  await expect(page.locator("#count")).toHaveText("3 / 3 件");
+  await expect(page.locator("#count")).toHaveText("4 / 4 件");
   await expect.poll(() => requests.length).toBe(1);
   await page.getByRole("button", { name: /job-b/ }).click();
   await expect(page.locator("#overlay")).toBeHidden();
@@ -196,7 +209,7 @@ test("SSE updates do not replace the loaded model or create another renderer", a
   });
   await page.goto("/#job=job-a");
   await expect(page.locator("#overlay")).toBeHidden();
-  await page.locator("#live").check();
+  await expect(page.locator("#live")).toBeChecked();
   await page.evaluate(() => (window as any).__galleryStream.emit("ready", { cursor: "one" }));
   await expect(page.locator("#connection")).toHaveText("Live");
   await expect(page.locator("#list-status")).toContainText("已读取");

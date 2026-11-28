@@ -15,7 +15,7 @@
     </div>
     <div class="header-actions">
       <span class="connection"><span class="dot"></span><span id="connection">Manual</span></span>
-      <label class="toggle"><input id="live" type="checkbox"> 实时更新</label>
+      <label class="toggle"><input id="live" type="checkbox" checked> 实时更新</label>
       <button id="refresh" type="button">刷新作品</button>
       <a id="bucket-link" target="_blank" rel="noopener noreferrer" class="button">HF Bucket ↗</a>
     </div>
@@ -24,7 +24,7 @@
     <aside class="collection panel" aria-label="作品库">
       <div class="panel-heading"><span class="eyebrow">01 / COLLECTION</span><h2>云端作品</h2></div>
       <label class="field-label" for="scope">归档空间</label>
-      <select id="scope"><option value="sprint3d">正式作品</option></select>
+      <select id="scope"><option value="all">全部作品</option><option value="sprint3d">正式作品</option></select>
       <label class="field-label" for="search">搜索任务 ID</label>
       <input id="search" type="search" placeholder="Search job ID" autocomplete="off">
       <div class="list-toolbar"><span id="count">—</span><span>最近上传优先</span></div>

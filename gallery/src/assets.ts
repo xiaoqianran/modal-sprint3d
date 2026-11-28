@@ -210,6 +210,25 @@ export async function listTrials(bucket: string, signal: AbortSignal,
     row.path !== PRODUCTION && validScope(row.path)).map(row => row.path))].sort();
 }
 
+// Bounded metadata fan-out; a failed scope must not silently hide its models.
+export async function listAllJobs(bucket: string, signal: AbortSignal,
+    fetcher: Fetcher = fetch): Promise<{ scopes: string[]; entries: JobEntry[] }> {
+  const scopes = await listTrials(bucket, signal, fetcher);
+  const pending = [PRODUCTION, ...scopes];
+  const entries: JobEntry[] = [];
+  const results = await Promise.allSettled(Array.from({ length: Math.min(4, pending.length) }, async () => {
+    while (pending.length) {
+      signal.throwIfAborted();
+      entries.push(...await listJobs(bucket, pending.shift()!, signal, fetcher));
+    }
+  }));
+  const failed = results.find(result => result.status === "rejected");
+  if (failed?.status === "rejected") throw failed.reason;
+  entries.sort((a, b) => (b.uploadedAt ?? "").localeCompare(a.uploadedAt ?? "") ||
+    a.scope.localeCompare(b.scope) || a.id.localeCompare(b.id));
+  return { scopes, entries };
+}
+
 async function responseFor(url: string, signal: AbortSignal, fetcher: Fetcher) {
   const response = await metadataFetch(url, signal, fetcher);
   if (!response.ok) {

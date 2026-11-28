@@ -1,5 +1,5 @@
 import "./style.css";
-import { bucketName, DEFAULT_BUCKET, PRODUCTION, listJobs, listTrials, readIndex,
+import { bucketName, DEFAULT_BUCKET, PRODUCTION, listJobs, listTrials, listAllJobs, readIndex,
   parseLocation, locationHash, RequestGate, followBucket, cloudOrigin, type Asset, type JobEntry, type TransferMode } from "./assets";
 import { Viewer, type ModelStats, type ViewMode, type LoadTimings, type RenderMetrics,
   type Lighting, type Quality, type CameraPreset } from "./viewer";
@@ -48,7 +48,9 @@ el<HTMLAnchorElement>("bucket-link").href = "https://huggingface.co/buckets/" + 
 
 const listGate = new RequestGate();
 const selectionGate = new RequestGate();
+const ALL = "all";
 let scope = PRODUCTION;
+let collection = ALL;
 let entries: JobEntry[] = [];
 let trialScopes: string[] = [];
 let selected: string | null = null;
@@ -143,19 +145,19 @@ function overlay(title: string, detail = "", percent: number | null = null, retr
 }
 
 function syncScopes() {
-  const scopes = [...new Set([PRODUCTION, ...trialScopes, scope])];
+  const scopes = [...new Set([ALL, PRODUCTION, ...trialScopes, scope])];
   ui.scope.replaceChildren(...scopes.map(value => {
     const option = document.createElement("option");
     option.value = value;
-    option.textContent = value === PRODUCTION ? "正式作品" : value.slice("sprint3d/trials/".length);
+    option.textContent = value === ALL ? "全部作品" : value === PRODUCTION ? "正式作品" : value.slice("sprint3d/trials/".length);
     return option;
   }));
-  ui.scope.value = scope;
+  ui.scope.value = collection;
 }
 
 function renderJobs() {
   const query = ui.search.value.trim().toLowerCase();
-  const visible = entries.filter(entry => entry.id.toLowerCase().includes(query));
+  const visible = entries.filter(entry => (entry.id + " " + entry.scope).toLowerCase().includes(query));
   ui.count.textContent = visible.length + " / " + entries.length + " 件";
   ui.more.hidden = visible.length <= limit;
   const fragment = document.createDocumentFragment();
@@ -163,9 +165,10 @@ function renderJobs() {
     const button = document.createElement("button");
     button.type = "button";
     button.className = "job";
-    button.setAttribute("aria-pressed", String(selected === entry.id));
+    button.setAttribute("aria-pressed", String(selected === entry.id && scope === entry.scope));
     button.title = entry.id;
     button.dataset.job = entry.id;
+    button.dataset.scope = entry.scope;
     const icon = document.createElement("span");
     icon.className = "job-icon";
     icon.textContent = "◇";
@@ -175,27 +178,27 @@ function renderJobs() {
     const name = document.createElement("strong");
     name.textContent = entry.id;
     const sub = document.createElement("small");
-    sub.textContent = entry.uploadedAt ? new Date(entry.uploadedAt).toLocaleString() : "已发布索引";
+    sub.textContent = (entry.scope === PRODUCTION ? "正式" : entry.scope.split("/").pop()) + " · " + (entry.uploadedAt ? new Date(entry.uploadedAt).toLocaleString() : "已发布索引");
     label.append(name, sub);
     button.append(icon, label);
     button.addEventListener("click", () => navigate(entry.scope, entry.id));
     fragment.append(button);
   }
   const focusedJob = document.activeElement instanceof HTMLElement
-    ? document.activeElement.dataset.job : undefined;
+    ? document.activeElement.dataset.job + "|" + document.activeElement.dataset.scope : undefined;
   const scrollHost = ui.jobs.closest(".collection");
   const scrollTop = scrollHost?.scrollTop ?? 0;
   ui.jobs.replaceChildren(fragment);
   if (focusedJob) {
     [...ui.jobs.querySelectorAll<HTMLButtonElement>(".job")]
-      .find(button => button.dataset.job === focusedJob)?.focus({ preventScroll: true });
+      .find(button => button.dataset.job + "|" + button.dataset.scope === focusedJob)?.focus({ preventScroll: true });
   }
   if (scrollHost) scrollHost.scrollTop = scrollTop;
 }
 
 function updateSelection() {
   for (const button of ui.jobs.querySelectorAll<HTMLButtonElement>(".job")) {
-    button.setAttribute("aria-pressed", String(button.dataset.job === selected));
+    button.setAttribute("aria-pressed", String(button.dataset.job === selected && button.dataset.scope === scope));
   }
 }
 
@@ -205,7 +208,7 @@ function renderDetails() {
     ["原件大小", bytes(activeAsset.size)],
     ["归档空间", scope],
     ["上传时间", (() => {
-      const date = entries.find(entry => entry.id === activeAsset?.job_id)?.uploadedAt;
+      const date = entries.find(entry => entry.id === activeAsset?.job_id && entry.scope === scope)?.uploadedAt;
       return date ? new Date(date).toLocaleString() : "—";
     })()],
     ["模型 Release", activeAsset.release],
@@ -245,25 +248,27 @@ async function refresh() {
   }
   // A stream burst must not continually abort a slow listing. Coalesce one
   // trailing refresh; changing the namespace still cancels the old request.
-  if (refreshingScope === scope) { refreshAgain = true; return; }
+  if (refreshingScope === collection) { refreshAgain = true; return; }
   const request = listGate.begin();
-  const requestedScope = scope;
-  refreshingScope = scope;
+  const requestedScope = collection;
+  refreshingScope = collection;
   refreshAgain = false;
   const started = performance.now();
   ui.refresh.disabled = true;
   ui.listStatus.textContent = "正在读取云端索引…";
   // Trial discovery is auxiliary; it must not delay the production list.
-  const trialLookup = listTrials(bucket, request.signal).then(scopes => {
+  const trialLookup = requestedScope === ALL ? Promise.resolve() : listTrials(bucket, request.signal).then(scopes => {
     if (request.current()) { trialScopes = scopes; syncScopes(); }
   }).catch(() => {
     // Direct trial share links still work; manual refresh retries discovery.
   });
   try {
-    const next = await listJobs(bucket, requestedScope, request.signal);
-    if (!request.current() || scope !== requestedScope) return;
-    const removed = selected !== null && entries.some(e => e.id === selected) &&
-      !next.some(e => e.id === selected);
+    const all = requestedScope === ALL ? await listAllJobs(bucket, request.signal) : null;
+    const next = all ? all.entries : await listJobs(bucket, requestedScope, request.signal);
+    if (!request.current() || collection !== requestedScope) return;
+    if (all) { trialScopes = all.scopes; syncScopes(); }
+    const removed = selected !== null && entries.some(e => e.id === selected && e.scope === scope) &&
+      !next.some(e => e.id === selected && e.scope === scope);
     entries = next;
     listMs = performance.now() - started;
     renderLoadMetrics();
@@ -276,7 +281,8 @@ async function refresh() {
       ui.notice.textContent = "该作品索引已从云端移除。";
     } else if (autoSelectLatest && selected === null && next.length) {
       autoSelectLatest = false;
-      history.replaceState(null, "", location.pathname + location.search + locationHash(scope, next[0].id));
+      scope = next[0].scope;
+      history.replaceState(null, "", location.pathname + location.search + galleryHash(scope, next[0].id));
       void choose(next[0].id);
     }
   } catch (error) {
@@ -379,31 +385,40 @@ async function choose(id: string | null) {
   }
 }
 
+function galleryHash(nextScope: string, job: string | null) {
+  const params = new URLSearchParams(locationHash(nextScope, job).replace(/^#/, ""));
+  params.set("collection", collection === ALL ? ALL : nextScope);
+  return params.size ? "#" + params.toString() : "";
+}
+
 function applyRoute(initial = false) {
   const route = parseLocation(location.hash);
-  const changed = route.scope !== scope;
+  const params = new URLSearchParams(location.hash.replace(/^#/, ""));
+  const nextCollection = params.get("collection") === ALL || !params.has("scope") && params.get("collection") !== PRODUCTION
+    ? ALL : route.scope;
+  const changed = nextCollection !== collection;
+  const selectionChanged = route.scope !== scope || selected !== route.job;
   if (initial || changed || route.job) autoSelectLatest = Boolean(!hasCloudProxy && !route.job && (initial || changed));
+  collection = nextCollection;
+  scope = route.scope;
   if (changed) {
-    selectionGate.cancel();
-    viewer?.clear();
-    scope = route.scope;
+    listGate.cancel();
     entries = [];
     listMs = null;
     refreshingScope = null;
     refreshAgain = false;
     renderLoadMetrics();
-    selected = null;
     limit = 60;
     ui.search.value = "";
-    syncScopes();
     renderJobs();
   }
-  if (initial || changed || selected !== route.job) void choose(route.job);
+  syncScopes();
+  if (initial || changed || selectionChanged) void choose(route.job);
   if (initial || changed) void refresh();
 }
 
 function navigate(nextScope: string, job: string | null) {
-  const hash = locationHash(nextScope, job);
+  const hash = galleryHash(nextScope, job);
   if (hash === location.hash) {
     if (job && selectionError) void choose(job);
     return;
@@ -412,7 +427,14 @@ function navigate(nextScope: string, job: string | null) {
   applyRoute();
 }
 
-ui.scope.addEventListener("change", () => navigate(ui.scope.value, null));
+ui.scope.addEventListener("change", () => {
+  const value = ui.scope.value;
+  const nextScope = value === ALL ? PRODUCTION : value;
+  const params = new URLSearchParams(locationHash(nextScope, null).replace(/^#/, ""));
+  params.set("collection", value);
+  history.pushState(null, "", location.pathname + location.search + "#" + params.toString());
+  applyRoute();
+});
 ui.search.addEventListener("input", () => { limit = 60; renderJobs(); });
 ui.more.addEventListener("click", () => { limit += 60; renderJobs(); });
 ui.refresh.addEventListener("click", () => { void refresh(); });
@@ -488,7 +510,7 @@ document.addEventListener("fullscreenchange", () => {
 ui.share.addEventListener("click", async () => {
   if (!selected) return;
   const url = new URL(location.href);
-  url.hash = locationHash(scope, selected);
+  url.hash = galleryHash(scope, selected);
   try {
     await navigator.clipboard.writeText(url.href);
     ui.notice.textContent = "已复制作品链接";
@@ -517,4 +539,4 @@ renderLoadMetrics();
 if (configurationError) {
   overlay("配置错误", configurationError);
   ui.listStatus.textContent = configurationError;
-} else applyRoute(true);
+} else { applyRoute(true); syncLive(); }

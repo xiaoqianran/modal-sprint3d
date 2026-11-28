@@ -2,7 +2,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import { asset, BUCKET, SHA, TRIAL, triangleGlb } from "../fixture";
 const mocks = vi.hoisted(() => ({ listFiles: vi.fn() }));
 vi.mock("@huggingface/hub", () => mocks);
-import { bucketName, publicUrl, indexPath, validateIndex, listJobs, listTrials,
+import { bucketName, publicUrl, indexPath, validateIndex, listJobs, listTrials, listAllJobs,
   parseLocation, locationHash, RequestGate, readIndex, validateGlb, fetchGlb, MAX_GLB_BYTES } from "../../src/assets";
 
 const signal = () => new AbortController().signal;
@@ -54,6 +54,16 @@ describe("listing is metadata-only", () => {
     expect((await listJobs(BUCKET, "sprint3d", signal(), fetcher)).map(j => j.id)).toEqual(["job-b", "job-a"]);
     expect(mocks.listFiles).toHaveBeenCalledWith(expect.objectContaining({ path: "sprint3d/jobs", recursive: false }));
     expect(fetcher).not.toHaveBeenCalled(); // the mock yields listing entries, not asset requests
+  });
+  it("merges production and trial indexes without collapsing same job IDs", async () => {
+    mocks.listFiles.mockImplementation(async function* (params: { path: string }) {
+      const path = params.path;
+      if (path === "sprint3d/trials") yield { type: "directory", path: TRIAL };
+      else yield { type: "file", path: path + "/same.json", uploadedAt: path.startsWith(TRIAL) ? "2026-02-01" : "2026-01-01" };
+    });
+    const result = await listAllJobs(BUCKET, signal());
+    expect(result.scopes).toEqual([TRIAL]);
+    expect(result.entries.map(e => [e.scope, e.id])).toEqual([[TRIAL, "same"], ["sprint3d", "same"]]);
   });
   it("discovers only valid trial directories", async () => {
     mocks.listFiles.mockImplementation(async function* () {

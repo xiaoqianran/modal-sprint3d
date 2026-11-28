@@ -85,8 +85,6 @@ export async function proxy(request: Request, fetcher: typeof fetch = fetch): Pr
 
   } else if (cacheable && kind === "index") {
     out.set("Cache-Control", "public, max-age=0, s-maxage=86400");
-  } else if (cacheable && kind === "tree") {
-    out.set("Cache-Control", "public, max-age=0, s-maxage=15");
   } else out.set("Cache-Control", "no-store");
   // Do not serve arbitrary upstream HTML under the gallery origin.
   const type = (out.get("Content-Type") ?? "").toLowerCase();
