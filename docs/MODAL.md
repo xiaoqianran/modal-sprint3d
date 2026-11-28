@@ -1012,3 +1012,209 @@ loading exceeds memory headroom. Run the isolated reference/candidate
 audit before enabling any additional optimization. Local upstream
 submodules are not initialized; native sparse kernel internals were
 not inspected or modified. No GPU tests were run in this follow-up.
+
+
+## Single-App parameterized loader (local candidate)
+
+The following replaces the earlier per-variant environment deployment
+workflow. One production App and one shared image expose a parameterized
+Sprint3DModel. Each immutable RuntimeConfig binds a distinct Modal
+container pool and snapshot; all pools reuse the pinned Volume v2 model
+store and verified kernel seed. Existing flags are command parameters,
+not image layers. The 2H8G experiment binds an explicit resource override.
+
+Deploy once, then run these commands in independent terminals (the
+candidate audit requires an already-passed reference report):
+
+    python -m modal deploy modal_app.py::app
+    python scripts/benchmark_loaders.py --mode fast --audit --rounds 1 --same 3 --varied 1
+    python scripts/benchmark_loaders.py --mode gpu --audit --rounds 1 --same 3 --varied 1 --reference <report.json>
+    python scripts/benchmark_loaders.py --mode gpu_stream --audit --rounds 1 --same 3 --varied 1 --reference <report.json>
+
+Do not pass --deploy to each parallel invocation. The acceptance script
+deploys once and retains all existing audit gates. Per-class Modal minute
+metrics can include concurrent parameter pools; use per-request receipts
+for configuration-specific performance. The explicit --restore-default
+command remains an emergency production redeploy with fast as the
+default parameter. Ordinary calls without parameters use the deployed
+default (gpu on normal deployment).
+
+Local SDK binding and preflight do not demonstrate remote snapshot
+reuse, actual pool separation, resource override behavior or throughput.
+Verify those on the next controlled remote acceptance before promotion.
+
+
+## Direct streaming candidate and next GPU test
+
+The --mode gpu_stream --stream-direct option reads each source tensor
+from the CPU safetensors mapping. Matching contiguous dtype/stride copies
+directly into independent, aligned GPU storage; mismatched dtype/stride
+retains the previous CUDA staging/conversion route. No storage is shared
+with the checkpoint and no asynchronous copy outlives its mapping.
+The route is opt-in until real GPU audit and performance tests pass.
+load_profile.transfer and each base event expose direct/staged tensor
+counts and source bytes. Counts are checked against the weight audit.
+
+Next run, in the single-App worktree (use the existing environment):
+
+    python -m unittest discover -s tests -p test_modal_app.py -v
+    python scripts/acceptance.py --stage preflight
+
+After confirming the production App is idle, the new acceptance command
+deploys once, runs CPU and direct GPU audit, staged-stream and direct-stream
+non-audited A/B, validates snapshot recovery and idempotence, and retains
+all original quality/performance gates:
+
+    python scripts/acceptance.py --stage gpu --allow-rollout --rollback-commit <verified_previous_sha> --candidate-mode gpu_stream --stream-direct
+
+The rollback SHA must actually identify the previous deployed revision.
+The staged/direct performance comparison is reported as direct_stream_ab;
+only matching first-round inputs enter performance calculations.
+Final mesh/texture signature differences still prevent automatic promotion,
+but acceptance records performance and snapshot evidence before returning
+review_required. Do not interpret a single cold-load measurement as a
+guaranteed speedup; repeat if the difference is small. Direct CPU mmap can
+increase host RSS or storage page faults; compare per-request memory and
+per-checkpoint receipts rather than class-aggregated metrics.
+
+For a focused parallel experiment, deploy the shared App once, obtain a
+passed audit reference report, and run the following commands in separate
+terminals without --deploy. Use the same reference for both:
+
+    python scripts/benchmark_loaders.py --mode gpu_stream --audit --rounds 1 --same 3 --varied 1 --reference <audit_report.json> --output outputs/stream-ab/staged-audit
+    python scripts/benchmark_loaders.py --mode gpu_stream --stream-direct --audit --rounds 1 --same 3 --varied 1 --reference <audit_report.json> --output outputs/stream-ab/direct-audit
+
+For non-audited A/B, use a passed non-audited reference and two rounds
+with --restore-single --check-idempotence. Both variants must use identical
+CPU/memory, seed and input selection; compare first-round load, capture
+init, pipeline wall, host/GPU memory and snapshot capture/instance IDs.
+Production default remains gpu until remote results justify promotion.
+
+
+## Converted Stream v2: one-time preconversion plus direct GPU reads
+
+The derived checkpoint cache now uses schema 2 with source/config hashes,
+pinned release and Torch version, target layout hash, byte and tensor
+counts. The original checkpoints remain immutable. Only files expected
+to save at least 128 MiB and 10 percent are converted (allowing 1 MiB
+for the safetensors header). The explicit fast CPU-reference build route
+verifies original hashes and round-trip tensor bytes before publishing a
+content-addressed payload and then its receipt, in separate Volume commits.
+Schema 1 cache entries are not reused or removed.
+
+Read mode checks the immutable receipt, expected identity, file size
+and Safetensors tensor metadata before binding GPU weights. Published
+payloads are content-addressed, never mutated in place, fully hashed and
+round-trip verified before the payload commit; the receipt is committed
+only afterwards. Ordinary cold starts trust that durable immutable
+Volume v2 receipt and do not rescan 11 GiB of payload. Explicit audit
+loads do a full streaming SHA-256 and compare GPU tensor bytes/layout
+against the CPU reference. Cache corruption or a failed Safetensors read
+falls back to pinned source weights. This trades per-start full-file
+verification for immutable publication semantics; periodic explicit
+audit remains mandatory before promotion. Misses or unreadable caches fall back to
+original weights, but benchmark/acceptance require every eligible
+checkpoint to hit and all build/read keys and payload SHA values to
+match, including after snapshot restoration. OOM is not hidden by fallback.
+
+Transfer receipts now distinguish dtype, layout, and policy staging,
+with both source and target byte counts. Layout-incompatible tensors
+still use the proven staging path. The A/B control is uncached Direct
+Stream; only converted-cache read differs. Compare first-round load,
+pipeline wall, staging target bytes and cache payload size. Snapshot
+failure remains a release blocker but completed performance evidence is
+saved before review_required. First handshake wall and per-round
+snapshot state are recorded separately from model load time.
+
+Next round (no commands executed by the code-writing task):
+
+    python scripts/acceptance.py --stage preflight
+    python scripts/acceptance.py --stage gpu --allow-rollout --app-name modal-sprint3d-trial-single-app --candidate-mode gpu_stream --stream-direct --converted-stream --snapshot-rounds 4
+
+The isolated trial command checks that the selected trial App is idle,
+deploys it once, builds the cache with the existing CPU-reference loader
+inside a GPU Class, audits the converted reader, compares uncached and
+cached direct-stream performance, and checks snapshot/idempotence.
+The CPU-only Volume probe still uses the separate prepare App. Production
+is not redeployed or rolled back by the trial command; an explicit
+production invocation still requires the verified rollback SHA.
+
+For parallel performance measurement, after the builder has completed
+and a matching non-audit CPU reference report is available, run these in
+separate terminals without redeploying the shared App:
+
+    python scripts/benchmark_loaders.py --app-name modal-sprint3d-trial-single-app --mode gpu_stream --stream-direct --rounds 3 --same 3 --varied 1 --restore-single --check-idempotence --reference <perf_report.json> --output outputs/converted-ab/raw
+    python scripts/benchmark_loaders.py --app-name modal-sprint3d-trial-single-app --mode gpu_stream --stream-direct --converted-cache read --rounds 3 --same 3 --varied 1 --restore-single --check-idempotence --reference <perf_report.json> --output outputs/converted-ab/cached
+
+Do not start reader pools before the build finishes. A pre-existing
+reader snapshot may contain fallback-loaded weights; the strict receipt
+gate detects this, and a fresh deployment is then necessary. Prefer a
+new deployment for cold-load comparisons; restored load_s describes
+the captured initialization, not actual restore latency. Keep the
+production default unchanged until GPU acceptance and repeated timings
+justify promotion.
+
+
+## High-risk review: regression handoff
+
+This review is isolated in modal-sprint3d-review while the earlier
+modal-sprint3d-single-app experiment runs. Do not modify the running
+worktree or redeploy its App before it has stopped. The schema-2 cache
+key format is unchanged, so the four verified converted files already
+published by the previous run may be reused after full SHA validation.
+No production changes are implied.
+
+- Resolve actual and logical Modal volume paths before checking manifest
+  identity. This fix was already proven by the preceding build/audit run.
+- Reject same-size corrupted cache files on cold load; report verification
+  time as cache.verify_s. CUDA RuntimeError and OOM are not recoverable
+  cache-format errors. Fall back only for known I/O or format failures.
+- After the build container's snapshot restore, reload the artifact
+  volume and confirm durable receipts still refer to the expected
+  payloads. Missing/stale receipts fail; do not claim cache creation.
+- Benchmark calls use spawn/get with recorded call IDs and bounded
+  deadlines, default 900s for startup, 2100s per inference RPC. Cancel
+  timed-out/interrupt calls without stopping the shared App. A failed
+  cancel is reported, not silently treated as successful.
+- Handshake and fresh result receipts must match the actual adapter
+  source SHA, not merely the requested parameters. CRLF/LF differences
+  are normalized. Legacy reference results remain usable only as
+  reference evidence, not as current deployment proof.
+- Require complete stats, decoder and stage receipts, per-batch and
+  cross-round cache provenance, matching audit scope, and nonempty
+  snapshot IDs. Keep existing strict final GLB review gates unchanged.
+
+Next operator commands, run only after the previous experiment is idle:
+
+    ..\modal-sprint3d\.venv\Scripts\python.exe scripts/acceptance.py --stage preflight
+    ..\modal-sprint3d\.venv\Scripts\python.exe scripts/acceptance.py --stage gpu --allow-rollout --app-name modal-sprint3d-trial-single-app --candidate-mode gpu_stream --stream-direct --converted-stream --snapshot-rounds 4
+
+The second command includes preflight again and deploys the selected
+isolated App only once. Deadline overrides are available as
+--startup-wait and --remote-timeout. Check all eligible cache hits and
+SHA values, actual load and cache verification timings, and two genuine
+snapshot restorations. Hashing approximately 11.14 GB on a fresh
+cached load can reduce the earlier speedup; no performance conclusion
+should be drawn until this version is measured. Restored capture
+load_s is not actual restore latency. A build snapshot with deleted
+receipts requires a fresh capture/redeployment, not a fake pass.
+
+
+The normal converted-cache read path reports integrity_mode=immutable_receipt;
+audit and build report full_sha256. Acceptance requires the correct mode
+for each phase. The performance A/B should demonstrate that cached cold
+load no longer pays a second full payload scan. The cache payload is
+content-addressed and must never be modified after its successful commit;
+repair publishes a new content hash and then atomically switches the
+receipt. A same-size corruption that still parses as valid Safetensors is
+not detected on an ordinary receipt-only load, so full audit is required
+for integrity assurance and the immutable Volume is part of the trust
+boundary.
+
+
+Snapshot acceptance treats the first new_capture transition as the
+initial post-deploy snapshot establishment; every subsequent transition
+must be a different instance restoring that same capture. Default is
+four rounds: initial capture establishment followed by two independent
+restores. Two rounds cannot prove restoration; three rounds prove one
+restore, while four provide one additional repeated restore.

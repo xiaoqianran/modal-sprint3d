@@ -1,12 +1,13 @@
-"""Explicitly roll the existing Modal App and benchmark loader variants.
+"""Benchmark parameterized loader variants in one deployed Modal App.
 
-No GPU work occurs on import. Run only in an agreed production test window.
+Deploy once; subsequent benchmark commands select independent parameter pools.
 """
 from __future__ import annotations
 
 import argparse
 import json
 import os
+import re
 import subprocess
 import sys
 import time
@@ -20,15 +21,64 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 APP = "modal-sprint3d"
 MODES = ("fast", "gpu", "gpu_stream")
-ENV_KEYS = ("SPRINT3D_LOAD_MODE", "SPRINT3D_LOAD_AUDIT", "SPRINT3D_PROFILE_MEMORY",
+ENV_KEYS = ("SPRINT3D_DEFAULT_MODE", "SPRINT3D_APP_NAME", "SPRINT3D_LOAD_MODE", "SPRINT3D_LOAD_AUDIT", "SPRINT3D_PROFILE_MEMORY",
             "SPRINT3D_RESOURCE_CPU", "SPRINT3D_RESOURCE_MEMORY",
             "SPRINT3D_OPTIMIZE_REQUEST", "SPRINT3D_RETAIN_ALLOCATOR", "SPRINT3D_CONVERTED_CACHE",
             "SPRINT3D_AUX_GPU", "SPRINT3D_STUDENT_GPU", "SPRINT3D_PREFETCH_BASE", "SPRINT3D_SHARE_NAF",
             "SPRINT3D_DEVICE_ATLAS", "SPRINT3D_STREAM_OVERLAP", "SPRINT3D_GPU_TEXTURE_PACK")
 
 
+def bounded_remote(method, args, timeout, on_call):
+    """Persist call identity, then bound waiting including queue/startup time."""
+    from modal.exception import TimeoutError as ModalTimeoutError
+
+    call = method.spawn(*args)
+
+    def cancel():
+        try:
+            # Do not stop the shared App or terminate unrelated containers.
+            call.cancel()
+            return None
+        except Exception as error:
+            return f"cancel failed for {call.object_id}: {error}"
+
+    try:
+        on_call(call.object_id)
+    except BaseException as error:
+        failure = cancel()
+        if failure:
+            error.add_note(failure)
+        raise
+    try:
+        return call.get(timeout=timeout)
+    except KeyboardInterrupt as error:
+        failure = cancel()
+        if failure:
+            error.add_note(failure)
+        raise
+    except (ModalTimeoutError, TimeoutError) as error:
+        failure = cancel()
+        detail = f"remote call {call.object_id} exceeded {timeout}s; inspect Modal startup logs"
+        if failure:
+            detail += f"; {failure}"
+        raise TimeoutError(detail) from error
+
+
+def snapshot_verified(states):
+    """The first new capture establishes the reusable snapshot; all later hops must restore."""
+    if not states:
+        return False
+    restorations = states[1:] if states[0] == "new_capture" else states
+    return bool(restorations) and all(state == "restored" for state in restorations)
+
+
 def snapshot_status(first, second):
+    for row in (first, second):
+        if not all(isinstance(row.get(k), str) and row[k] for k in ("instance_id", "capture_id")):
+            raise RuntimeError("missing snapshot identity")
     if first["instance_id"] == second["instance_id"]:
+        if first["capture_id"] != second["capture_id"]:
+            raise RuntimeError("one live instance reported different snapshot captures")
         return "same_instance"
     return "restored" if first["capture_id"] == second["capture_id"] else "new_capture"
 
@@ -48,14 +98,45 @@ def first_stage_difference(reference, actual):
     return None
 
 
+def validate_runtime_receipt(receipt, config, policy, source_sha, handshake=False):
+    """Require the deployed adapter revision as well as the parameter handshake."""
+    if receipt.get("source_sha256") != source_sha:
+        raise RuntimeError("remote adapter source fingerprint mismatch; redeploy the intended revision")
+    if receipt.get("experiment") != config or receipt.get("runtime_policy") != policy:
+        raise RuntimeError("runtime receipt mismatch")
+    if handshake and receipt.get("load_profile_mode") != config["mode"]:
+        raise RuntimeError("runtime loader mode mismatch")
+
+
+PARITY_FIELDS = ("camera", "prepared_size", "ss_tokens", "hr_tokens", "resolution",
+                 "source_vertices", "source_faces", "export_settings")
+DECODER_HASH_KEYS = {"fine_coords", "fine_latent", "texture_latent"}
+
+
+def validate_parity_receipt(row, audit):
+    """Even a one-sample standalone run must contain complete parity evidence."""
+    stats = row.get("stats", {})
+    if any(k not in stats or stats[k] is None for k in PARITY_FIELDS):
+        raise RuntimeError("source parity evidence missing")
+    if audit:
+        hashes = row.get("parity_sha256", {})
+        if (set(hashes) != DECODER_HASH_KEYS or
+                not all(isinstance(sha, str) and re.fullmatch(r"[a-f0-9]{64}", sha)
+                        for sha in hashes.values())):
+            raise RuntimeError("incomplete decoder input hashes")
+        stages = row.get("parity_stages", {})
+        if set(stages) != set(EARLY_STAGE_ORDER) or not all(stages.values()):
+            raise RuntimeError("incomplete early-stage trace")
+
+
 def parity_check(reference, actual, audit):
     """Compare same input/seed geometry and decoder inputs, not nondeterministic GLB bytes."""
-    fields = ("camera", "prepared_size", "ss_tokens", "hr_tokens", "resolution",
-              "source_vertices", "source_faces", "export_settings")
-    for key in fields:
-        if reference["stats"].get(key) != actual["stats"].get(key):
-            raise RuntimeError(f"source parity differs: {key}: {reference['stats'].get(key)!r} != "
-                               f"{actual['stats'].get(key)!r}")
+    for key in PARITY_FIELDS:
+        if key not in reference["stats"] or key not in actual["stats"]:
+            raise RuntimeError(f"source parity evidence missing: {key}")
+        if reference["stats"][key] != actual["stats"][key]:
+            raise RuntimeError(f"source parity differs: {key}: {reference['stats'][key]!r} != "
+                               f"{actual['stats'][key]!r}")
     if audit:
         expected = reference.get("parity_sha256")
         if not expected or actual.get("parity_sha256") != expected:
@@ -64,6 +145,49 @@ def parity_check(reference, actual, audit):
             difference = first_stage_difference(reference, actual)
             if difference:
                 raise RuntimeError(f"early stage parity differs: {difference['stage']}")
+
+
+def converted_cache_evidence(routes, action, audit=False):
+    """Fail closed for benchmarks; production cache reads may fall back."""
+    if action not in ("build", "read"):
+        raise ValueError("cache evidence requires build or read")
+    if len(routes) != 7 or len({e["label"] for e in routes}) != 7:
+        raise RuntimeError("incomplete converted checkpoint coverage")
+    payloads = {}
+    source_bytes = 0
+    eligible_count = 0
+    for event in routes:
+        info = event.get("cache", {})
+        status = event.get("converted_cache")
+        if type(info.get("eligible")) is not bool or not info.get("key"):
+            raise RuntimeError("missing converted checkpoint identity")
+        if not info["eligible"]:
+            if (status != "not_worth_storing" or info.get("payload_bytes") != 0
+                    or info.get("payload_sha256") is not None):
+                raise RuntimeError(f"unexpected cache for ineligible checkpoint: {event['label']}")
+            continue
+        eligible_count += 1
+        allowed = ("prepared", "already_prepared") if action == "build" else ("hit",)
+        if status not in allowed:
+            raise RuntimeError(f"eligible checkpoint did not {action}: {event['label']}: {status}")
+        integrity = info.get("integrity_mode")
+        expected_integrity = "full_sha256" if action == "build" or audit else "immutable_receipt"
+        if integrity != expected_integrity:
+            raise RuntimeError(f"unexpected cache integrity mode for {event['label']}: {integrity}")
+        key, size = info["key"], info.get("payload_bytes", 0)
+        sha = info.get("payload_sha256")
+        if (key in payloads or not re.fullmatch(r"[a-f0-9]{64}", key)
+                or not isinstance(sha, str) or not re.fullmatch(r"[a-f0-9]{64}", sha)
+                or not info["target_bytes"] < size < info["source_bytes"]):
+            raise RuntimeError("invalid converted checkpoint receipt")
+        payloads[key] = {"size": size, "sha256": sha}
+        source_bytes += info["source_bytes"]
+    if not payloads:
+        raise RuntimeError("no checkpoint eligible for conversion")
+    payload_bytes = sum(item["size"] for item in payloads.values())
+    return {"eligible": eligible_count, "covered": len(payloads),
+            "payloads": payloads, "source_bytes": source_bytes,
+            "payload_bytes": payload_bytes, "saved_bytes": source_bytes - payload_bytes}
 
 
 def summarize(rows):
@@ -122,22 +246,16 @@ def run(args):
               "student_gpu": args.gpu_students,
               "prefetch_base": args.prefetch_base, "share_naf": args.share_naf,
               "device_atlas": args.device_atlas, "stream_overlap": args.stream_overlap,
-              "gpu_texture_pack": args.gpu_texture_pack}
-    if args.restore_default:
-        # Explicitly select the last validated CPU route even after GPU promotion.
-        env["SPRINT3D_LOAD_MODE"] = "fast"
-    else:
-        env.update({"SPRINT3D_LOAD_MODE": args.mode, "SPRINT3D_LOAD_AUDIT": str(int(args.audit)),
-                    "SPRINT3D_PROFILE_MEMORY": "1", "SPRINT3D_RESOURCE_CPU": str(args.cpu),
-                    "SPRINT3D_RESOURCE_MEMORY": str(args.memory)})
-        for key, value in policy.items():
-            env["SPRINT3D_" + key.upper()] = str(int(value)) if isinstance(value, bool) else value
+              "gpu_texture_pack": args.gpu_texture_pack, "stream_direct": args.stream_direct}
+    env["SPRINT3D_APP_NAME"] = args.app_name
     env.update(PYTHONUTF8="1", PYTHONIOENCODING="utf-8")
     for key in ENV_KEYS:
         os.environ.pop(key, None)
         if key in env:
             os.environ[key] = env[key]
     if args.restore_default:
+        # Emergency production rollback only; normal variants never redeploy.
+        env["SPRINT3D_DEFAULT_MODE"] = "fast"
         subprocess.run([sys.executable, "-m", "modal", "deploy", "modal_app.py::app"],
                        cwd=ROOT, env=env, check=True)
         return 0
@@ -151,15 +269,16 @@ def run(args):
         baseline = json.loads(Path(args.reference).read_text(encoding="utf-8"))
         if baseline.get("status") != "passed":
             raise ValueError("reference report must have passed")
-        if args.audit and not baseline["config"]["audit"]:
-            raise ValueError("audit requires an audit reference report")
+        if baseline["config"]["audit"] != args.audit:
+            raise ValueError("reference and candidate audit scopes must match")
+        if not baseline.get("results"):
+            raise ValueError("reference report contains no samples")
         if (args.cpu, args.memory) == (2, 8192):
             expected = {"mode": args.mode, "cpu": 4, "memory_mib": 16384}
-            if any(baseline["config"].get(k) != v for k, v in expected.items()):
-                raise ValueError("2H8G must reference the same validated 4H16G GPU loader")
+            if any(baseline["config"].get(k) != v for k, v in expected.items()) or baseline.get("runtime_policy") != policy:
+                raise ValueError("2H8G must reference the same validated 4H16G GPU loader and policy")
         for row in baseline["results"]:
-            if args.audit and set(row.get("parity_stages", {})) != set(EARLY_STAGE_ORDER):
-                raise ValueError("reference lacks complete early-stage trace; rerun CPU audit")
+            validate_parity_receipt(row, args.audit)
             key = (row["request"]["release"], row["request"]["input_sha256"], row["request"]["seed"])
             if key in reference:
                 parity_check(reference[key], row, args.audit)
@@ -167,15 +286,37 @@ def run(args):
                 reference[key] = row
     out = ROOT / args.output / f"{args.mode}-{args.cpu}h-{args.memory}m-{'audit' if args.audit else 'perf'}-{uuid.uuid4().hex[:8]}"
     out.mkdir(parents=True)
-    from modal_app import atomic_json, download_result, selected_kernel_seed
+    from modal_app import RuntimeConfig, bind_runtime, atomic_json, download_result, selected_kernel_seed, runtime_source_sha256, read_benchmark_receipt
     import modal
 
-    report = {"config": config, "runtime_policy": policy, "status": "running", "deployment_s": None,
+    runtime = RuntimeConfig(**config, **policy)
+    source_sha = runtime_source_sha256()
+    report = {"source_sha256": source_sha, "app_name": args.app_name, "config": config, "runtime_policy": policy, "status": "running", "deployment_s": None,
               "snapshot_required": args.rounds > 1, "rounds": [],
-              "results": [], "raw_rounds": [], "snapshot": None, "metrics_file": None}
+              "results": [], "raw_rounds": [], "snapshot": None, "metrics_file": None,
+              "remote_calls": []}
     path = out / "report.json"
     atomic_json(path, report)
     start_utc = datetime.now(timezone.utc).isoformat()
+
+    def invoke(name, method, *call_args, timeout=None):
+        record = {"stage": name, "status": "submitting"}
+        report["remote_calls"].append(record)
+        atomic_json(path, report)
+        def submitted(call_id):
+            record.update(call_id=call_id, status="running")
+            atomic_json(path, report)
+            print("REMOTE_CALL", name, call_id, flush=True)
+        try:
+            result = bounded_remote(method, call_args, timeout or args.remote_timeout, submitted)
+        except BaseException as error:
+            record.update(status="failed", error=f"{type(error).__name__}: {error}")
+            atomic_json(path, report)
+            raise
+        record["status"] = "passed"
+        atomic_json(path, report)
+        return result
+
     try:
         if args.deploy:
             assert selected_kernel_seed(), "validated kernel seed was not selected"
@@ -188,20 +329,21 @@ def run(args):
         # Probing an old live instance repeatedly would extend its idle lifetime.
         if args.deploy:
             time.sleep(75)
-        model = modal.Cls.from_name(APP, "Sprint3DModel")()
-        identity = model.runtime_identity.remote()
+        model = bind_runtime(modal.Cls.from_name(args.app_name, "Sprint3DModel"), runtime)
+        handshake_started = time.perf_counter()
+        identity = invoke("runtime_identity", model.runtime_identity, timeout=args.startup_wait)
+        report["runtime_identity_wall_s"] = time.perf_counter() - handshake_started
         report["runtime_identity"] = identity
         atomic_json(path, report)
-        if (identity.get("experiment") != config or identity.get("runtime_policy") != policy
-                or identity.get("load_profile_mode") != args.mode):
-            raise RuntimeError("runtime handshake mismatch: " + json.dumps(
-                {"expected": {"experiment": config, "runtime_policy": policy}, "actual": identity}))
+        validate_runtime_receipt(identity, config, policy, source_sha, handshake=True)
         print("RUNTIME_IDENTITY_OK", json.dumps(identity), flush=True)
         audit_seen = {}
         for i in range(args.rounds):
             started = time.perf_counter()
             same, varied = (1, 0) if args.restore_single and i > 0 else (args.same, args.varied)
-            results = model.benchmark.remote(uuid.uuid4().hex, same, varied, 0)
+            batch_id = uuid.uuid4().hex
+            receipt = invoke(f"benchmark_round_{i + 1}", model.benchmark, batch_id, same, varied, 0, True)
+            results = read_benchmark_receipt(receipt, batch_id)
             elapsed = time.perf_counter() - started
             raw_path = out / f"round-{i + 1:02d}-raw.json"
             atomic_json(raw_path, results)
@@ -209,11 +351,15 @@ def run(args):
             atomic_json(path, report)
             if len(results) != same + varied:
                 raise RuntimeError("incomplete benchmark batch")
+            round_cache = None
             for result in results:
-                if result.get("experiment") != config or result.get("runtime_policy") != policy:
+                try:
+                    validate_runtime_receipt(result, config, policy, source_sha)
+                except RuntimeError:
                     report["unexpected_receipt"] = {k: result.get(k) for k in
-                        ("job_id", "experiment", "runtime_policy", "instance_id", "snapshot_capture_id")}
-                    raise RuntimeError("runtime receipt mismatch: " + json.dumps(report["unexpected_receipt"]))
+                        ("job_id", "source_sha256", "experiment", "runtime_policy", "instance_id", "snapshot_capture_id")}
+                    atomic_json(path, report)
+                    raise
                 if not result["smoke"]["passed"] or result["smoke"]["texture_size"] != [4096, 4096]:
                     raise RuntimeError("GLB quality validation failed")
                 if result["kernel_cache"]["status"] != "restored":
@@ -229,6 +375,18 @@ def run(args):
                 expected_route = "meta_assign" if args.mode == "fast" else args.mode
                 if profile["mode"] != args.mode or len(routes) != 7 or any(e["route"] != expected_route for e in routes):
                     raise RuntimeError("incomplete loader route")
+                if policy["stream_direct"]:
+                    transfer = profile.get("transfer", {})
+                    if transfer.get("direct_tensors", 0) <= 0 or transfer.get("direct_bytes", 0) <= 0:
+                        raise RuntimeError("direct stream did not transfer any real tensors")
+                    if any(e.get("transfer", {}).get("direct_tensors", 0)
+                           + e.get("transfer", {}).get("staged_tensors", 0) <= 0 for e in routes):
+                        raise RuntimeError("incomplete checkpoint transfer evidence")
+                    if args.audit and any(e["transfer"]["direct_tensors"] + e["transfer"]["staged_tensors"]
+                                          != e["audited_tensors"] for e in routes):
+                        raise RuntimeError("transfer count differs from weight audit")
+                elif profile.get("transfer", {}).get("direct_tensors", 0):
+                    raise RuntimeError("unexpected direct stream route")
                 if policy["student_gpu"]:
                     student_reads = [e for e in profile["events"] if e["stage"] == "students_read" and e.get("route") == "gpu"]
                     student_binds = [e for e in profile["events"] if e["stage"] == "students_bind" and e.get("route") == "gpu_assign"]
@@ -275,18 +433,17 @@ def run(args):
                     raise RuntimeError("no actual checkpoint prefetch")
                 if args.share_naf and (not profile.get("naf_shared") or profile.get("naf_instances") != 1):
                     raise RuntimeError("NAF sharing did not take effect")
-                if args.converted_cache == "build" and any(e.get("converted_cache") not in
-                        ("prepared", "already_prepared", "not_worth_storing") for e in routes):
-                    raise RuntimeError("converted cache build did not finish")
-                if args.converted_cache == "read":
-                    cache_states = [e.get("converted_cache") for e in routes]
-                    if "hit" not in cache_states or "fallback" in cache_states:
-                        raise RuntimeError(f"no usable converted cache or cache read failed: {cache_states}")
+                if args.converted_cache != "off":
+                    evidence = converted_cache_evidence(routes, args.converted_cache, audit=args.audit)
+                    if round_cache is None:
+                        round_cache = evidence
+                    elif round_cache != evidence:
+                        raise RuntimeError("converted cache provenance differs within batch")
+                    if report["rounds"] and evidence != report["rounds"][0]["cache_evidence"]:
+                        raise RuntimeError("converted cache provenance changed across rounds")
                 if args.audit and args.mode != "fast" and not all(e["audited_tensors"] > 0 for e in routes):
                     raise RuntimeError("missing GPU tensor audit")
-                if args.audit and (not result.get("parity_sha256")
-                                   or set(result.get("parity_stages", {})) != set(EARLY_STAGE_ORDER)):
-                    raise RuntimeError("missing decoder hash or early-stage trace")
+                validate_parity_receipt(result, args.audit)
                 key = (result["request"]["release"], result["request"]["input_sha256"], result["request"]["seed"])
                 expected = reference[key] if reference else audit_seen.setdefault(key, result) if args.audit else None
                 if expected is not None and expected is not result:
@@ -320,34 +477,43 @@ def run(args):
                                      "commit_groups": len(groups), "batch_reload_s": r["batch_reload_s"],
                                      "warmup_s": r["snapshot_warmup_s"], "capture_init_s": r["enter_s"],
                                      "warmup_timings": r.get("warmup_timings"),
+                                     "transfer": r["load_profile"].get("transfer", {}),
                                      "aux_routes": [e for e in r["load_profile"]["events"]
                                                     if e["stage"] in ("dinov3", "moge", "rmbg", "naf")],
                                      "prefetch_hits": r["load_profile"].get("prefetch_hits", 0),
                                      "naf_instances": r["load_profile"].get("naf_instances"),
                                      "converted_cache": {e["label"]: e.get("converted_cache") for e in routes},
+                                     "cache_evidence": round_cache,
                                      "memory": r.get("memory"), "summary": summarize(results)})
+            if len(report["rounds"]) > 1:
+                report["rounds"][-1]["snapshot_state"] = snapshot_status(*report["rounds"][-2:])
             atomic_json(path, report)
             print("LOADER_ROUND", json.dumps(report["rounds"][-1]), flush=True)
             if i + 1 < args.rounds:
                 time.sleep(args.idle_seconds)
         report["snapshot"] = [snapshot_status(a, b) for a, b in zip(report["rounds"], report["rounds"][1:])]
         report["summary"] = summarize(report["results"])
-        report["snapshot_verified"] = bool(report["snapshot"]) and all(s == "restored" for s in report["snapshot"])
+        report["snapshot_verified"] = snapshot_verified(report["snapshot"])
         if args.check_idempotence:
             first = results[0]
-            repeated = model.smoke.remote(first["job_id"], first["request"]["seed"])
+            repeated = invoke("idempotent_retry", model.smoke, first["job_id"], first["request"]["seed"])
             if not repeated.get("cache_hit") or any(repeated[k] != first[k] for k in ("job_id", "path", "size", "sha256", "request")):
                 raise RuntimeError("idempotent retry did not return original verified job")
             try:
-                model.smoke.remote(first["job_id"], first["request"]["seed"] + 1)
+                invoke("idempotent_conflict", model.smoke, first["job_id"], first["request"]["seed"] + 1)
             except ValueError as exc:
                 if "different request" not in str(exc):
                     raise
+                report["remote_calls"][-1]["status"] = "expected_rejection"
             else:
                 raise RuntimeError("same job ID accepted a different seed")
             report["idempotence"] = "passed"
         report["status"] = ("passed" if not report["snapshot_required"] or report["snapshot_verified"]
                             else "snapshot_unverified")
+    except KeyboardInterrupt:
+        report["status"] = "interrupted"
+        report["error"] = "operator interrupted"
+        raise
     except Exception as error:
         report["status"] = "failed"
         report["error"] = f"{type(error).__name__}: {error}"
@@ -357,7 +523,7 @@ def run(args):
         # Minute buckets can arrive late; this export is supplemental, not a peak measurement.
         try:
             metrics = subprocess.run([sys.executable, "-m", "modal", "function", "metrics",
-                                      f"{APP}/Sprint3DModel.*", "--since", start_utc,
+                                      f"{args.app_name}/Sprint3DModel.*", "--since", start_utc,
                                       "--bucket-size", "1m", "--group", "cpu", "--group", "memory",
                                       "--group", "gpu", "--json"], cwd=ROOT, env=env,
                                      capture_output=True, text=True, encoding="utf-8", timeout=90)
@@ -365,6 +531,7 @@ def run(args):
                 data = json.loads(metrics.stdout)
                 atomic_json(out / "modal-metrics.json", data)
                 report["metrics_file"] = "modal-metrics.json"
+                report["metrics_scope"] = "app/class aggregate; may include other parameter pools"
                 report["minute_metrics"] = {}
                 for series in data["series"]:
                     if series["name"] not in ("cpu_usage_avg", "cpu_requested_avg",
@@ -387,8 +554,9 @@ def run(args):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--app-name", default=APP, help="isolated experiment App; default is production")
     parser.add_argument("--mode", choices=MODES, default="fast")
-    parser.add_argument("--deploy", action="store_true", help="roll existing production App before benchmarking")
+    parser.add_argument("--deploy", action="store_true", help="deploy the shared App once; omit for additional configurations")
     parser.add_argument("--restore-default", action="store_true", help="roll back to fast 4H16G without running GPU tests")
     parser.add_argument("--audit", action="store_true", help="weight/decoder bitwise audit; do not use audit timings for performance")
     parser.add_argument("--reference", help="path to passed matching reference report")
@@ -400,6 +568,10 @@ def main():
     parser.add_argument("--same", type=int, default=1)
     parser.add_argument("--varied", type=int, default=2)
     parser.add_argument("--idle-seconds", type=int, default=75)
+    parser.add_argument("--startup-wait", type=int, default=900,
+                        help="client-side handshake deadline including GPU queue/startup, seconds")
+    parser.add_argument("--remote-timeout", type=int, default=2100,
+                        help="client-side deadline for each benchmark or idempotency call, seconds")
     parser.add_argument("--output", default="outputs/loader-study")
     parser.add_argument("--download-workers", type=int, default=4,
                         help="parallel SDK downloads, between 1 and 8")
@@ -415,6 +587,7 @@ def main():
     group.add_argument("--legacy-aux", dest="gpu_aux", action="store_false")
     parser.set_defaults(gpu_aux=False)
     parser.add_argument("--gpu-students", action="store_true", help="direct Student/LoRA GPU load")
+    parser.add_argument("--stream-direct", action="store_true", help="gpu_stream: copy exact-layout CPU mmap tensors straight into final GPU storage")
     parser.add_argument("--prefetch-base", action="store_true", help="prefetch one base checkpoint on a separate CUDA stream")
     parser.add_argument("--share-naf", action="store_true", help="share one frozen NAF and deduplicate guide hooks")
     group = parser.add_mutually_exclusive_group()
@@ -424,6 +597,8 @@ def main():
     parser.add_argument("--stream-overlap", action="store_true", help="use stream-local waits for texture stages")
     parser.add_argument("--gpu-texture-pack", action="store_true", help="convert texture maps to uint8 before D2H")
     args = parser.parse_args()
+    if args.app_name != APP and not (args.app_name.startswith(APP + "-trial-") and args.app_name.isascii() and all(c.isalnum() or c == "-" for c in args.app_name) and len(args.app_name) <= 64):
+        parser.error("isolated App must use modal-sprint3d-trial-<name>")
     if not args.restore_default:
         if (args.device_atlas or args.stream_overlap or args.gpu_texture_pack) and not args.optimized_request:
             parser.error("mesh candidates require --optimized-request")
@@ -431,6 +606,10 @@ def main():
             parser.error("GPU optimizations require a GPU loader")
         if not 1 <= args.download_workers <= 8:
             parser.error("download-workers must be 1..8")
+        if min(args.startup_wait, args.remote_timeout) < 1:
+            parser.error("remote deadlines must be positive")
+        if args.stream_direct and args.mode != "gpu_stream":
+            parser.error("--stream-direct requires --mode gpu_stream")
         if args.prefetch_base and (args.mode != "gpu" or args.audit or args.converted_cache != "off"):
             parser.error("base prefetch requires gpu, no audit and converted cache off")
         if args.share_naf and args.mode == "fast":

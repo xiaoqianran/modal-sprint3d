@@ -22,7 +22,7 @@ from statistics import median
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
-from scripts.benchmark_loaders import ENV_KEYS
+from scripts.benchmark_loaders import APP, ENV_KEYS
 
 REQUIRED_STATS = ("camera", "prepared_size", "ss_tokens", "hr_tokens", "resolution",
                   "source_vertices", "source_faces", "output_vertices", "output_faces",
@@ -69,12 +69,12 @@ def fingerprints():
     return {name: digest_file(ROOT / name) for name in FILES}
 
 
-def run_logged(args, log, *, cwd=ROOT, env=None):
+def run_logged(args, log, *, cwd=ROOT, env=None, allowed_exit_codes=(0,)):
     log = Path(log)
     print("RUN", subprocess.list2cmdline([str(a) for a in args]), "LOG", log, flush=True)
     with log.open("wb") as f:
         result = subprocess.run(args, cwd=cwd, env=env or clean_env(), stdout=f, stderr=subprocess.STDOUT)
-    if result.returncode:
+    if result.returncode not in allowed_exit_codes:
         with log.open("rb") as f:
             f.seek(max(0, log.stat().st_size - 10000))
             message = f.read().decode("utf-8", errors="replace")
@@ -89,25 +89,28 @@ def preflight(out):
                out / "pinned-sources.log")
     run_logged([sys.executable, "-m", "unittest", "discover", "-s", "tests", "-p", "test_modal_app.py", "-v"],
                out / "unit-tests.log")
-    code = ("import modal_app as m; "
+    code = ("import json, sys, modal_app as m; "
+            "runtime=m.RuntimeConfig(**json.loads(sys.argv[1])); "
             "assert m.selected_kernel_seed()==m.KERNEL_CACHE_SEED and m.selected_kernel_seed(); "
-            "print(m.LOAD_MODE,m.RESOURCE_CPU,m.RESOURCE_MEMORY,m.CONVERTED_CACHE,m.selected_kernel_seed())")
+            "m.bind_runtime(m.Sprint3DModel,runtime); "
+            "print(runtime.parameters(),m.selected_kernel_seed())")
     profiles = {
         "default": {},
-        "cpu_reference": {"SPRINT3D_LOAD_MODE": "fast"},
-        "audit": {"SPRINT3D_LOAD_AUDIT": "1"},
-        "gpu_stream": {"SPRINT3D_LOAD_MODE": "gpu_stream"},
-        "converted_build": {"SPRINT3D_LOAD_MODE": "fast", "SPRINT3D_CONVERTED_CACHE": "build"},
-        "converted_read": {"SPRINT3D_CONVERTED_CACHE": "read"},
-        "advanced": {"SPRINT3D_PREFETCH_BASE": "1", "SPRINT3D_SHARE_NAF": "1",
-                     "SPRINT3D_STUDENT_GPU": "1", "SPRINT3D_AUX_GPU": "1",
-                     "SPRINT3D_OPTIMIZE_REQUEST": "1", "SPRINT3D_DEVICE_ATLAS": "1",
-                     "SPRINT3D_STREAM_OVERLAP": "1", "SPRINT3D_GPU_TEXTURE_PACK": "1"},
-        "smaller_reservation": {"SPRINT3D_RESOURCE_CPU": "2", "SPRINT3D_RESOURCE_MEMORY": "8192"},
+        "cpu_reference": {"mode": "fast"},
+        "audit": {"audit": True},
+        "gpu_stream": {"mode": "gpu_stream"},
+        "gpu_stream_direct": {"mode": "gpu_stream", "stream_direct": True},
+        "converted_build": {"mode": "fast", "converted_cache": "build"},
+        "converted_read": {"converted_cache": "read"},
+        "converted_direct_read": {"mode": "gpu_stream", "stream_direct": True, "converted_cache": "read"},
+        "advanced": {"prefetch_base": True, "share_naf": True, "student_gpu": True,
+                     "aux_gpu": True, "optimize_request": True, "device_atlas": True,
+                     "stream_overlap": True, "gpu_texture_pack": True},
+        "smaller_reservation": {"cpu": 2, "memory_mib": 8192},
     }
     for name, flags in profiles.items():
-        run_logged([sys.executable, "-c", code], out / f"config-{name}.log",
-                   env={**clean_env(), **flags})
+        run_logged([sys.executable, "-c", code, json.dumps(flags)], out / f"config-{name}.log")
+
     return {"status": "passed", "profiles": list(profiles)}
 
 
@@ -286,9 +289,13 @@ def identity(row):
     return request["release"], request["input_sha256"], request["seed"]
 
 
-def inspect_report(path, args):
+def inspect_report(path, args, allow_snapshot_unverified=False):
     report = json.loads(path.read_text(encoding="utf-8"))
-    require(report["status"] == "passed", f"phase not accepted: {path}: {report['status']}")
+    allowed = ("passed", "snapshot_unverified") if allow_snapshot_unverified else ("passed",)
+    require(report["status"] in allowed, f"phase not accepted: {path}: {report['status']}")
+    if report["status"] == "snapshot_unverified":
+        require(len(report.get("rounds", [])) >= 2 and report.get("idempotence") == "passed",
+                "incomplete snapshot experiment")
     require(report["results"], "empty benchmark report")
     signatures = []
     for row in report["results"]:
@@ -362,12 +369,25 @@ def performance(reference, candidate, args):
             "reference_metrics": reference.get("minute_metrics"), "candidate_metrics": candidate.get("minute_metrics")}
 
 
-def previous_app_idle():
+def compare_cache_provenance(build, candidate):
+    expected = build["rounds"][0]["cache_evidence"]
+    actual = candidate["rounds"][0]["cache_evidence"]
+    require(expected["payloads"] and expected == actual,
+            "read cache provenance differs from verified build")
+    for round_info in candidate["rounds"]:
+        require(round_info["cache_evidence"] == expected,
+                "cache provenance changed across containers")
+    return actual
+
+
+def previous_app_idle(app_name=APP, allow_missing=False):
     rows = json.loads(subprocess.check_output([sys.executable, "-m", "modal", "app", "list", "--json"],
                                               cwd=ROOT, env=clean_env(), text=True, encoding="utf-8"))
-    active = [r for r in rows if r.get("description") == "modal-sprint3d" and r.get("state") == "deployed"]
+    active = [r for r in rows if r.get("description") == app_name and r.get("state") == "deployed"]
+    if not active and allow_missing:
+        return None
     require(len(active) == 1 and int(active[0]["tasks"]) == 0,
-            "production App is not uniquely idle; reserve an exclusive maintenance window first")
+            f"App {app_name} is not uniquely idle; reserve an exclusive maintenance window first")
     return active[0]
 
 
@@ -392,37 +412,47 @@ def restore_previous(commit, out):
 
 
 def gpu_acceptance(out, state, args, report_path):
-    require(args.allow_rollout and args.rollback_commit, "GPU run requires --allow-rollout and --rollback-commit")
-    require(re.fullmatch(r"[0-9a-fA-F]{7,40}", args.rollback_commit), "rollback commit must be a Git SHA")
-    previous = git("rev-parse", "--verify", args.rollback_commit + "^{commit}")
-    state["previous_commit"] = previous
-    state["production_before"] = previous_app_idle()
-    state["rollback"] = {"status": "not_needed"}
+    require(args.allow_rollout, "GPU run requires --allow-rollout")
+    production = args.app_name == APP
+    previous = None
+    if production:
+        require(args.rollback_commit and re.fullmatch(r"[0-9a-fA-F]{7,40}", args.rollback_commit),
+                "production rollback commit must be a Git SHA")
+        previous = git("rev-parse", "--verify", args.rollback_commit + "^{commit}")
+        state["previous_commit"] = previous
+        state["production_before"] = previous_app_idle()
+    else:
+        state["trial_before"] = previous_app_idle(args.app_name, allow_missing=True)
+    state["app_name"] = args.app_name
+    state["rollback"] = {"status": "not_needed" if production else "not_applicable"}
     state["gpu_status"] = "running"
     save_json(report_path, state)
 
-    def phase(name, flags, reference=None):
+    def phase(name, flags, reference=None, allow_snapshot_unverified=False):
         nonlocal touched
         require(fingerprints() == state["source_sha256"], "source changed during acceptance")
         phase_dir = out / name
         phase_dir.mkdir()
-        command = [sys.executable, "scripts/benchmark_loaders.py", "--deploy", "--output", str(phase_dir), *flags]
+        command = [sys.executable, "scripts/benchmark_loaders.py", "--app-name", args.app_name,
+                   "--startup-wait", str(args.startup_wait), "--remote-timeout", str(args.remote_timeout),
+                   "--output", str(phase_dir), *flags]
         if reference is not None:
             command.extend(["--reference", str(reference)])
         state["gpu_phases"][name] = {"status": "running", "command": command}
         save_json(report_path, state)
         touched = True
         try:
-            run_logged(command, phase_dir / "execution.log")
+            run_logged(command, phase_dir / "execution.log",
+                       allowed_exit_codes=(0, 2) if allow_snapshot_unverified else (0,))
             paths = list(phase_dir.glob("*/report.json"))
             require(len(paths) == 1, f"expected one benchmark report in {phase_dir}")
             path = paths[0]
-            result, signatures = inspect_report(path, args)
+            result, signatures = inspect_report(path, args, allow_snapshot_unverified)
         except BaseException as exc:
             state["gpu_phases"][name].update(status="failed", error=f"{type(exc).__name__}: {exc}")
             save_json(report_path, state)
             raise
-        state["gpu_phases"][name] = {"status": "passed", "report": str(path),
+        state["gpu_phases"][name] = {"status": result["status"], "report": str(path),
                                       "samples": len(result["results"]),
                                       "snapshot_verified": result.get("snapshot_verified", False)}
         save_json(report_path, state)
@@ -446,41 +476,89 @@ def gpu_acceptance(out, state, args, report_path):
     audit = ["--rounds", "1", "--same", "3", "--varied", "1", "--audit"]
     normal = ["--same", "3", "--varied", "1"]
     legacy = ["--mode", "fast", "--legacy-request", "--legacy-atlas", "--legacy-aux"]
+    candidate = ["--mode", args.candidate_mode] + (["--stream-direct"] if args.stream_direct else [])
+    if args.converted_stream:
+        candidate += ["--converted-cache", "read"]
     advanced = (["--gpu-students", "--gpu-aux", "--optimized-request", "--device-atlas",
                  "--share-naf", "--stream-overlap", "--gpu-texture-pack"] if args.advanced else [])
     outcome = "failed"
     touched = False
     interrupted = False
     try:
+        # Deploy the parameterized class exactly once for all phases.
+        touched = True
+        run_logged([sys.executable, "-m", "modal", "deploy", "modal_app.py::app"], out / "shared-deploy.log",
+                   env={**clean_env(), "SPRINT3D_APP_NAME": args.app_name})
+        time.sleep(75)
         ref_a, ra, qa = (reused_reference("01_reference_audit") if args.reference_run
                          else phase("01_reference_audit", legacy + audit))
-        cand_a, ca, qc = phase("02_candidate_audit", ["--mode", "gpu", *advanced, *audit], ref_a)
+        built = None
+        if args.converted_stream:
+            # One explicit writer; wait for verified Volume receipts before any reader pool starts.
+            _, built, _ = phase("01b_converted_build",
+                                [*legacy, "--converted-cache", "build", "--audit",
+                                 "--rounds", "1", "--same", "1", "--varied", "0"], ref_a)
+        cand_a, ca, qc = phase("02_candidate_audit", [*candidate, *advanced, *audit], ref_a)
+        if built is not None:
+            state["converted_cache"] = compare_cache_provenance(built, ca)
         require(ra["results"][0]["native_wheel_hashes"] == ca["results"][0]["native_wheel_hashes"],
                 "reference/candidate native wheel manifests differ")
         if args.advanced:
             state["aux_routes"] = check_aux(ca)
         state["quality_differences"] = compare_quality(qa, qc)
         save_json(report_path, state)
-        if state["quality_differences"]:
-            raise ReviewRequired("final geometry/encoded PBR payload differs; inspect quality.json and both GLBs")
         ref_p, rp, qp = (reused_reference("03_reference_perf") if args.reference_run
                          else phase("03_reference_perf", legacy + normal + ["--rounds", "1"]))
-        candidate_flags = ["--mode", "gpu", *advanced, *normal, "--rounds", "2",
+        candidate_flags = [*candidate, *advanced, *normal, "--rounds", str(args.snapshot_rounds),
                            "--restore-single", "--check-idempotence", "--idle-seconds", str(args.idle_seconds)]
-        if args.advanced:
+        if args.advanced and args.candidate_mode == "gpu":
             candidate_flags.append("--prefetch-base")
-        cand_p, cp, qcp = phase("04_candidate_perf", candidate_flags, ref_p)
-        require(cp.get("snapshot_verified") and cp.get("idempotence") == "passed",
-                "cross-container restore or idempotence not proved")
+        control = None
+        comparison_key = "converted_stream_ab" if args.converted_stream else "direct_stream_ab"
+        if args.stream_direct:
+            # Isolate only the flag under test. The converted candidate is
+            # compared with uncached Direct Stream, not with CPU loading.
+            control_flags = list(candidate_flags)
+            if args.converted_stream:
+                index = control_flags.index("--converted-cache")
+                del control_flags[index:index + 2]
+            else:
+                control_flags.remove("--stream-direct")
+            control_flags[control_flags.index("--rounds") + 1] = "1"
+            control_flags.remove("--restore-single")
+            control_flags.remove("--check-idempotence")
+            _, control, _ = phase("03b_uncached_direct_perf" if args.converted_stream
+                                  else "03b_staged_stream_perf", control_flags, ref_p)
+        cand_p, cp, qcp = phase("04_candidate_perf", candidate_flags, ref_p,
+                              allow_snapshot_unverified=True)
+        state["snapshot_verified"] = bool(cp.get("snapshot_verified"))
+        state["idempotence"] = cp.get("idempotence")
+        if built is not None:
+            compare_cache_provenance(built, cp)
         require(rp["results"][0]["native_wheel_hashes"] == cp["results"][0]["native_wheel_hashes"],
                 "performance native wheel manifests differ")
         if args.advanced:
             state["aux_routes_perf"] = check_aux(cp)
         state["performance_quality_differences"] = compare_quality(qp, qcp)
         state["performance"] = performance(rp, cp, args)
+        if control is not None:
+            comparison = performance(control, cp, args)
+            old = control["results"][0]["load_profile"]["transfer"]
+            new = cp["results"][0]["load_profile"]["transfer"]
+            comparison.update(reference_transfer=old, candidate_transfer=new,
+                              faster_load=comparison["load_ratio"] < 1)
+            if args.converted_stream:
+                comparison["fewer_staged_target_bytes"] = new["staged_target_bytes"] < old["staged_target_bytes"]
+            state[comparison_key] = comparison
         save_json(report_path, state)
-        if state["performance_quality_differences"]:
-            raise ReviewRequired("normal performance outputs differ; inspect final GLBs")
+        if not state["snapshot_verified"] or state["idempotence"] != "passed":
+            raise ReviewRequired("cross-container restore or idempotence not proved; A/B evidence retained")
+        if state["quality_differences"] or state["performance_quality_differences"]:
+            raise ReviewRequired("final geometry/encoded PBR payload differs; inspect quality.json and both GLBs")
+        if control is not None and (not state[comparison_key]["faster_load"]
+                                    or not state[comparison_key]["pipeline_pass"]
+                                    or (args.converted_stream and not state[comparison_key]["fewer_staged_target_bytes"])):
+            raise ReviewRequired("candidate did not demonstrate a loading speedup and expected transfer improvement")
         if not state["performance"]["pipeline_pass"] or not state["performance"]["load_pass"]:
             raise ReviewRequired("performance regression beyond chosen threshold; repeat only the affected phase")
         outcome = "passed"
@@ -494,8 +572,10 @@ def gpu_acceptance(out, state, args, report_path):
     finally:
         state["gpu_status"] = outcome
         if touched:
-            if outcome == "passed" and args.keep_candidate:
-                state["rollback"] = {"status": "not_requested", "live": "validated profiled candidate"}
+            if not production:
+                state["rollback"] = {"status": "not_applicable", "trial_app": args.app_name}
+            elif outcome == "passed" and args.keep_candidate:
+                state["rollback"] = {"status": "not_requested", "live": "shared parameterized App with production default gpu"}
             elif interrupted:
                 state["rollback"] = {"status": "manual_required", "reason": "verify remote call stopped before rolling"}
             else:
@@ -511,21 +591,42 @@ def gpu_acceptance(out, state, args, report_path):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--stage", choices=("preflight", "volume", "gpu", "all"), default="preflight")
-    parser.add_argument("--allow-rollout", action="store_true", help="exclusive maintenance window; roll existing GPU App")
+    parser.add_argument("--app-name", default=APP, help="production or isolated modal-sprint3d-trial-* App")
+    parser.add_argument("--allow-rollout", action="store_true", help="explicit permission to deploy the selected GPU App")
     parser.add_argument("--rollback-commit", help="operator-confirmed previous deployed Git SHA")
-    parser.add_argument("--keep-candidate", action="store_true", help="keep the tested profiled candidate only if every gate passes")
+    parser.add_argument("--keep-candidate", action="store_true", help="keep the shared parameterized App only if every gate passes")
     parser.add_argument("--hard-faults", action="store_true", help="abruptly exit isolated CPU probe containers")
+    parser.add_argument("--candidate-mode", choices=("gpu", "gpu_stream"), default="gpu_stream")
+    parser.add_argument("--stream-direct", action="store_true", help="test direct mmap-to-final-GPU candidate")
+    parser.add_argument("--converted-stream", action="store_true", help="build verified CPU-reference cache, then compare cached and uncached direct stream")
     parser.add_argument("--advanced", action="store_true", help="also audit NAF/stream/texture and exercise prefetch in performance run")
     parser.add_argument("--reference-run", help="reuse the CPU reference phases of an existing acceptance directory with identical source hashes")
     parser.add_argument("--idle-seconds", type=int, default=75)
+    parser.add_argument("--startup-wait", type=int, default=900)
+    parser.add_argument("--remote-timeout", type=int, default=2100)
+    parser.add_argument("--snapshot-rounds", type=int, choices=range(2, 6), default=4)
     parser.add_argument("--gpu-peak-gib", type=float, default=80)
     parser.add_argument("--pipeline-regression-pct", type=float, default=5)
     parser.add_argument("--load-regression-pct", type=float, default=10)
     args = parser.parse_args()
-    if args.stage in ("gpu", "all") and not (args.allow_rollout and args.rollback_commit):
-        parser.error("GPU stages require --allow-rollout and --rollback-commit")
+    if args.stream_direct and args.candidate_mode != "gpu_stream":
+        parser.error("--stream-direct requires --candidate-mode gpu_stream")
+    if args.converted_stream and not args.stream_direct:
+        parser.error("--converted-stream requires --stream-direct")
+    if args.app_name != APP and not (args.app_name.startswith(APP + "-trial-")
+                                    and args.app_name.isascii()
+                                    and all(c.isalnum() or c == "-" for c in args.app_name)
+                                    and len(args.app_name) <= 64):
+        parser.error("isolated App must use modal-sprint3d-trial-<name>")
+    if args.stage in ("gpu", "all") and (not args.allow_rollout or
+                                        (args.app_name == APP and not args.rollback_commit)):
+        parser.error("GPU stages require --allow-rollout; production also requires --rollback-commit")
+    if args.app_name != APP and args.rollback_commit:
+        parser.error("isolated trials do not accept a production rollback commit")
     if args.idle_seconds <= 60 or not 0 < args.gpu_peak_gib <= 85:
         parser.error("idle must exceed scaledown window; GPU peak limit must be 0..85 GiB")
+    if min(args.startup_wait, args.remote_timeout) < 1:
+        parser.error("remote deadlines must be positive")
     if min(args.pipeline_regression_pct, args.load_regression_pct) < 0:
         parser.error("regression thresholds must be nonnegative")
 

@@ -1,5 +1,4 @@
 """Modal-native Sprint3D: build once, load once, generate on one GPU."""
-from __future__ import annotations
 
 import hashlib
 import json
@@ -14,6 +13,7 @@ import uuid
 from pathlib import Path
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
+from dataclasses import dataclass, fields
 from tempfile import TemporaryDirectory
 
 import modal
@@ -33,42 +33,83 @@ from modal_wheels import (
 )
 CPU = 4
 MAX_IMAGE_BYTES = 20 * 1024 * 1024
-# Exact checkpoint assignment + shared frozen DINOv3 passed two real GLB smoke tests.
-# Isolate whole-checkpoint GPU materialization; auxiliary/Student/request routes are opt-in.
-# fast remains the explicit CPU reference.
-LOAD_MODE = os.environ.get("SPRINT3D_LOAD_MODE", "gpu")
-LOAD_AUDIT = os.environ.get("SPRINT3D_LOAD_AUDIT", "0") == "1"
-PROFILE_MEMORY = os.environ.get("SPRINT3D_PROFILE_MEMORY", "0") == "1"
-OPTIMIZE_REQUEST = os.environ.get("SPRINT3D_OPTIMIZE_REQUEST", "0") == "1"
-RETAIN_ALLOCATOR = os.environ.get("SPRINT3D_RETAIN_ALLOCATOR", "1") == "1"
-CONVERTED_CACHE = os.environ.get("SPRINT3D_CONVERTED_CACHE", "off")
-AUX_GPU = os.environ.get("SPRINT3D_AUX_GPU", "0") == "1"
-STUDENT_GPU = os.environ.get("SPRINT3D_STUDENT_GPU", "0") == "1"
-PREFETCH_BASE = os.environ.get("SPRINT3D_PREFETCH_BASE", "0") == "1"
-SHARE_NAF = os.environ.get("SPRINT3D_SHARE_NAF", "0") == "1"
-DEVICE_ATLAS = os.environ.get("SPRINT3D_DEVICE_ATLAS", "0") == "1"
-STREAM_OVERLAP = os.environ.get("SPRINT3D_STREAM_OVERLAP", "0") == "1"
-GPU_TEXTURE_PACK = os.environ.get("SPRINT3D_GPU_TEXTURE_PACK", "0") == "1"
-if CONVERTED_CACHE not in ("off", "read", "build"):
-    raise ValueError("converted cache must be off, read or build")
-if CONVERTED_CACHE == "build" and LOAD_MODE != "fast":
-    raise ValueError("converted cache must be built with the CPU reference loader")
-if CONVERTED_CACHE == "read" and LOAD_MODE not in ("gpu", "gpu_stream"):
-    raise ValueError("converted cache read requires a GPU loader")
-RESOURCE_CPU = int(os.environ.get("SPRINT3D_RESOURCE_CPU", str(CPU)))
-RESOURCE_MEMORY = int(os.environ.get("SPRINT3D_RESOURCE_MEMORY", "16384"))
 GPU_LOAD_MODES = ("gpu", "gpu_stream")
-if LOAD_MODE not in ("fast", "baseline", "shared", *GPU_LOAD_MODES):
-    raise ValueError(f"unknown load mode: {LOAD_MODE}")
-if (RESOURCE_CPU, RESOURCE_MEMORY) not in ((4, 16384), (2, 8192)):
-    raise ValueError("only 4H16G and experimental 2H8G are supported")
-if (RESOURCE_CPU, RESOURCE_MEMORY) == (2, 8192) and LOAD_MODE not in GPU_LOAD_MODES:
-    raise ValueError("validate a GPU loader before testing 2H8G")
+# Only the explicit emergency production rollback changes this default.
+DEFAULT_MODE = os.environ.get("SPRINT3D_DEFAULT_MODE", "gpu")
+if DEFAULT_MODE not in ("fast", *GPU_LOAD_MODES):
+    raise ValueError("invalid production default mode")
+
+
+@dataclass(frozen=True)
+class RuntimeConfig:
+    """One immutable configuration per Modal parameterized container."""
+    mode: str = "gpu"
+    audit: bool = False
+    memory_profile: bool = False
+    cpu: int = CPU
+    memory_mib: int = 16384
+    optimize_request: bool = False
+    retain_allocator: bool = True
+    converted_cache: str = "off"
+    aux_gpu: bool = False
+    student_gpu: bool = False
+    prefetch_base: bool = False
+    share_naf: bool = False
+    device_atlas: bool = False
+    stream_overlap: bool = False
+    gpu_texture_pack: bool = False
+    stream_direct: bool = False
+
+    def __post_init__(self):
+        if self.mode not in ("fast", *GPU_LOAD_MODES):
+            raise ValueError(f"unknown load mode: {self.mode}")
+        if (self.cpu, self.memory_mib) not in ((4, 16384), (2, 8192)):
+            raise ValueError("only 4H16G and experimental 2H8G are supported")
+        if self.cpu == 2 and self.mode == "fast":
+            raise ValueError("2H8G requires GPU loading")
+        if self.converted_cache not in ("off", "read", "build"):
+            raise ValueError("converted cache must be off, read or build")
+        if self.converted_cache == "build" and self.mode != "fast":
+            raise ValueError("converted cache build requires CPU-reference loading")
+        if self.converted_cache == "read" and self.mode not in GPU_LOAD_MODES:
+            raise ValueError("converted cache read requires GPU loading")
+        if self.mode == "fast" and (self.aux_gpu or self.student_gpu or self.share_naf or self.optimize_request):
+            raise ValueError("GPU optimizations require a GPU loader")
+        if (self.device_atlas or self.stream_overlap or self.gpu_texture_pack) and not self.optimize_request:
+            raise ValueError("mesh optimizations require optimized request")
+        if self.stream_direct and self.mode != "gpu_stream":
+            raise ValueError("direct streaming requires gpu_stream")
+        if self.prefetch_base and (self.mode != "gpu" or self.audit or self.converted_cache != "off"):
+            raise ValueError("base prefetch requires gpu, no audit and converted cache off")
+
+    def parameters(self):
+        return {field.name: getattr(self, field.name) for field in fields(self)}
+
+    def experiment(self):
+        return {key: getattr(self, key) for key in ("mode", "audit", "memory_profile", "cpu", "memory_mib")}
+
+    def policy(self):
+        experiment = self.experiment()
+        return {key: value for key, value in self.parameters().items() if key not in experiment}
+
+    @classmethod
+    def from_instance(cls, instance):
+        return cls(**{field.name: getattr(instance, field.name) for field in fields(cls)})
+
+
+def bind_runtime(model_class, runtime):
+    """Bind one canonical parameter set; resource overrides only for 2H8G."""
+    if (runtime.cpu, runtime.memory_mib) != (CPU, 16384):
+        model_class = model_class.with_options(cpu=runtime.cpu, memory=runtime.memory_mib)
+    return model_class(**runtime.parameters())
+
+
 # Only promote an immutable seed after exact-runtime cross-container validation.
 KERNEL_CACHE_SEED = {'key': '4d47fc6c92c29fb60b8e96cc252b136ff488c5e245605ae0da0f46ceb2e64ea9', 'sha256': '269f71d9052dbdf4f04e8d7c957f95e0923e0ed562869d5585c23c77dd9a9ba1'}
 CACHE_NAMES = ("sprint3d-triton", "sprint3d-cuda", "flexgemm-autotune.json")
 
-app = modal.App("modal-sprint3d")
+APP_NAME = os.environ.get("SPRINT3D_APP_NAME", "modal-sprint3d")
+app = modal.App(APP_NAME)
 # A separate, ephemeral app avoids hydrating the expensive GPU image for downloads.
 prepare_app = modal.App("modal-sprint3d-prepare")
 model_store = modal.Volume.from_name("model-store", create_if_missing=True, version=2)
@@ -290,19 +331,6 @@ image = (image
         "SPRINT3D_KERNEL_CACHE_SEED": json.dumps(selected_kernel_seed(), sort_keys=True),
     })
     # Only these cheap runtime mounts change during ordinary inference-code edits.
-    .env({"SPRINT3D_LOAD_MODE": LOAD_MODE, "SPRINT3D_LOAD_AUDIT": str(int(LOAD_AUDIT)),
-          "SPRINT3D_PROFILE_MEMORY": str(int(PROFILE_MEMORY)),
-          "SPRINT3D_RESOURCE_CPU": str(RESOURCE_CPU), "SPRINT3D_RESOURCE_MEMORY": str(RESOURCE_MEMORY),
-          "SPRINT3D_OPTIMIZE_REQUEST": str(int(OPTIMIZE_REQUEST)),
-          "SPRINT3D_RETAIN_ALLOCATOR": str(int(RETAIN_ALLOCATOR)),
-          "SPRINT3D_CONVERTED_CACHE": CONVERTED_CACHE,
-          "SPRINT3D_AUX_GPU": str(int(AUX_GPU)),
-          "SPRINT3D_STUDENT_GPU": str(int(STUDENT_GPU)),
-          "SPRINT3D_PREFETCH_BASE": str(int(PREFETCH_BASE)),
-          "SPRINT3D_SHARE_NAF": str(int(SHARE_NAF)),
-          "SPRINT3D_DEVICE_ATLAS": str(int(DEVICE_ATLAS)),
-          "SPRINT3D_STREAM_OVERLAP": str(int(STREAM_OVERLAP)),
-          "SPRINT3D_GPU_TEXTURE_PACK": str(int(GPU_TEXTURE_PACK))})
     .add_local_dir(ROOT / "src/sprint3d", f"{REMOTE}/src/sprint3d", ignore=["**/__pycache__", "**/*.pyc"])
     .add_local_file(ROOT / "weights/sources.json", f"{REMOTE}/weights/sources.json")
     .add_local_python_source("modal_wheels", "modal_mesh")
@@ -313,6 +341,11 @@ def validate_job_id(job_id: str) -> str:
     if not re.fullmatch(r"[A-Za-z0-9_-]{1,80}", job_id):
         raise ValueError("job_id must contain 1-80 ASCII letters, digits, underscores or hyphens")
     return job_id
+
+
+def runtime_source_sha256() -> str:
+    """Fingerprint the actual uploaded adapter, independent of checkout newlines."""
+    return hashlib.sha256(Path(__file__).read_bytes().replace(b"\r\n", b"\n")).hexdigest()
 
 
 def sha256_file(path: Path) -> str:
@@ -730,7 +763,7 @@ class CheckpointPrefetch:
         self.future = None
 
 
-def load_profiled_model(config, weights, mode="baseline"):
+def load_profiled_model(config, weights, runtime):
     """Measure upstream loading; experimental accelerations are scoped to startup."""
     from contextlib import ExitStack
     from functools import wraps
@@ -739,9 +772,10 @@ def load_profiled_model(config, weights, mode="baseline"):
     import torch
     from sprint3d.pipeline import Sprint3D
 
+    mode = runtime.mode
     if mode not in ("baseline", "shared", "fast", *GPU_LOAD_MODES):
         raise ValueError(f"unknown load mode {mode}")
-    if CONVERTED_CACHE == "build" and mode != "fast":
+    if runtime.converted_cache == "build" and mode != "fast":
         raise ValueError("cache build requires CPU-reference Meta loading")
     started = time.perf_counter()
     weights.apply_environment()
@@ -769,14 +803,14 @@ def load_profiled_model(config, weights, mode="baseline"):
     original_students = student_load.load_release
     original_equal = conditioning._state_dicts_equal
     original_moge = inference.load_moge_model
-    gpu_aux = mode in GPU_LOAD_MODES and AUX_GPU
-    gpu_students = mode in GPU_LOAD_MODES and STUDENT_GPU
+    gpu_aux = mode in GPU_LOAD_MODES and runtime.aux_gpu
+    gpu_students = mode in GPU_LOAD_MODES and runtime.student_gpu
     prefetch = None
     naf_models = {}
 
     def record(stage, label, tick, **details):
         event = {"stage": stage, "label": label, "seconds": time.perf_counter() - tick, **details}
-        if PROFILE_MEMORY:
+        if runtime.memory_profile:
             event["memory"] = memory_sample()
         events.append(event)
         print("LOAD_STAGE " + json.dumps(event), flush=True)
@@ -796,10 +830,11 @@ def load_profiled_model(config, weights, mode="baseline"):
         tick = time.perf_counter()
         if mode == "fast" or mode in GPU_LOAD_MODES:
             try:
-                model = load_exact_meta_model(models, path, kwargs, mode=mode, audit=LOAD_AUDIT,
-                                              prefetch=prefetch)
+                model = load_exact_meta_model(models, path, kwargs, mode=mode, audit=runtime.audit,
+                                              prefetch=prefetch, converted_cache=runtime.converted_cache,
+                                              stream_direct=runtime.stream_direct)
             except (ValueError, RuntimeError, TypeError, NotImplementedError, OSError) as error:
-                if mode in GPU_LOAD_MODES or CONVERTED_CACHE == "build" or isinstance(error, torch.cuda.OutOfMemoryError):
+                if mode in GPU_LOAD_MODES or runtime.converted_cache == "build" or isinstance(error, torch.cuda.OutOfMemoryError):
                     raise
                 record("meta_rejected", Path(path).name, tick, reason=str(error)[:240])
             else:
@@ -811,8 +846,13 @@ def load_profiled_model(config, weights, mode="baseline"):
                 cache_status = getattr(model, "_modal_checkpoint_cache", "off")
                 if hasattr(model, "_modal_checkpoint_cache"):
                     del model._modal_checkpoint_cache
+                transfer = model._modal_checkpoint_transfer
+                del model._modal_checkpoint_transfer
+                cache_info = model._modal_checkpoint_cache_info
+                del model._modal_checkpoint_cache_info
                 record("base", Path(path).name, tick, route=route, converted_cache=cache_status,
-                       audited_tensors=len(model.state_dict()) if LOAD_AUDIT and mode in GPU_LOAD_MODES else 0)
+                       cache=cache_info, transfer=transfer,
+                       audited_tensors=len(model.state_dict()) if runtime.audit and mode in GPU_LOAD_MODES else 0)
                 return model
         model = original_base(path, **kwargs)
         record("base", Path(path).name, tick, route="upstream")
@@ -886,7 +926,7 @@ def load_profiled_model(config, weights, mode="baseline"):
         torch.cuda.synchronize()
         record("students_read", "load_release", tick, route="gpu",
                adapters=len(state), tensors=sum(len(v.state) for v in state.values()))
-        if LOAD_AUDIT:
+        if runtime.audit:
             from safetensors import safe_open
             audit_started = time.perf_counter()
             audited = 0
@@ -909,7 +949,7 @@ def load_profiled_model(config, weights, mode="baseline"):
     def bind_students(model, state):
         tick = time.perf_counter()
         count = bind_gpu_lora_state(model, state)
-        if LOAD_AUDIT:
+        if runtime.audit:
             params = dict(model.named_parameters())
             for name, source in state.items():
                 a = params[name].detach().contiguous().reshape(-1).view(torch.uint8)
@@ -917,14 +957,14 @@ def load_profiled_model(config, weights, mode="baseline"):
                 if not torch.equal(a, b):
                     raise RuntimeError(f"bound student tensor bytes differ: {name}")
         record("students_bind", type(model).__name__, tick, route="gpu_assign", tensors=count,
-               audited_tensors=count if LOAD_AUDIT else 0)
+               audited_tensors=count if runtime.audit else 0)
         return count
 
     def same_weights(left, right):
         return left is right or original_equal(left, right)
 
     with ExitStack() as stack:
-        if mode == "gpu" and PREFETCH_BASE and not LOAD_AUDIT and CONVERTED_CACHE == "off":
+        if mode == "gpu" and runtime.prefetch_base and not runtime.audit and runtime.converted_cache == "off":
             root = Path(weights.model_dir())
             args = json.loads((root / "pipeline.json").read_text(encoding="utf-8"))["args"]
             names = inference.Pixal3DImageTo3DPipeline.model_names_to_load
@@ -950,7 +990,7 @@ def load_profiled_model(config, weights, mode="baseline"):
                 return model
 
             stack.enter_context(patch.object(AutoModelForImageSegmentation, "from_pretrained", classmethod(rembg)))
-        if mode in GPU_LOAD_MODES and SHARE_NAF:
+        if mode in GPU_LOAD_MODES and runtime.share_naf:
             original_aux = auxiliary.use_pinned_auxiliary_models
 
             def pinned_aux(inference_module, root, sources=None):
@@ -1015,7 +1055,7 @@ def load_profiled_model(config, weights, mode="baseline"):
             raise RuntimeError("incomplete pinned GPU student route")
         if sum(e["tensors"] for e in bindings) != reads[0]["tensors"]:
             raise RuntimeError("incomplete GPU student tensor assignment")
-    if CONVERTED_CACHE == "build":
+    if runtime.converted_cache == "build":
         routes = [e for e in events if e["stage"] == "base" and e.get("route") == "meta_assign"]
         if len(routes) != 7 or any(e.get("converted_cache") not in
                                     ("prepared", "already_prepared", "not_worth_storing") for e in routes):
@@ -1029,13 +1069,15 @@ def load_profiled_model(config, weights, mode="baseline"):
         raise RuntimeError("DINOv3 must remain frozen and in eval mode")
     naf_instances = {id(extractor.naf_model) for _, extractor in extractors
                      if getattr(extractor, "use_naf_upsample", False)}
-    naf_shared = mode in GPU_LOAD_MODES and SHARE_NAF
+    naf_shared = mode in GPU_LOAD_MODES and runtime.share_naf
     if naf_shared and (len(naf_instances) != 1 or any(
             extractor.naf_model is None or extractor.naf_model.training
             or any(p.requires_grad for p in extractor.naf_model.parameters())
             for _, extractor in extractors if getattr(extractor, "use_naf_upsample", False))):
         raise RuntimeError("expected one frozen NAF instance")
-    profile = {"mode": mode, "total_s": time.perf_counter() - started, "bootstrap_s": bootstrap_s,
+    transfers = [e["transfer"] for e in events if e["stage"] == "base" and "transfer" in e]
+    transfer_summary = {key: sum(t[key] for t in transfers) for key in TRANSFER_KEYS}
+    profile = {"mode": mode, "transfer": transfer_summary, "total_s": time.perf_counter() - started, "bootstrap_s": bootstrap_s,
                "pipeline_load_s": model.info.get("pipeline_load_s"),
                "students_load_s": model.info.get("students_load_s"),
                "dino_instances": len(ids), "extractors": len(extractors), "events": events,
@@ -1051,19 +1093,45 @@ def load_profiled_model(config, weights, mode="baseline"):
     return model, profile
 
 
+# The derived cache is a standard safetensors file in CPU-reference dtype.
+# A conservative header allowance avoids producing negligible savings.
+CONVERTED_HEADER_ALLOWANCE = 2**20
+TRANSFER_KEYS = (
+    "direct_tensors", "direct_bytes", "direct_target_bytes",
+    "staged_tensors", "staged_bytes", "staged_target_bytes",
+    "dtype_tensors", "dtype_bytes", "layout_tensors", "layout_bytes",
+    "policy_tensors", "policy_bytes",
+)
+
+
+def converted_cache_eligible(identity):
+    original = identity["source_size"]
+    return original - identity["target_bytes"] - CONVERTED_HEADER_ALLOWANCE >= max(128 * 2**20, original // 10)
+
+
+def converted_payload_size_valid(size, identity):
+    return (type(size) is int
+            and identity["target_bytes"] < size <= identity["target_bytes"] + CONVERTED_HEADER_ALLOWANCE
+            and identity["source_size"] - size >= max(128 * 2**20, identity["source_size"] // 10))
+
+
 def converted_checkpoint_identity(weight_file, expected):
     """Bind derived artifacts to immutable source/config and exact target tensor layout."""
     import torch
 
     source = next(item for item in MANIFEST["sources"] if item["name"] == "pixal3d")
-    relative = weight_file.relative_to(Path("/data") / source["local_dir"])
+    root = (Path("/data") / source["local_dir"]).resolve()
+    relative = Path(weight_file).resolve().relative_to(root)
     entries = {entry["path"]: entry for entry in source["files"]}
     checkpoint = entries[relative.as_posix()]
     config = entries[relative.with_suffix(".json").as_posix()]
     layout = {name: [list(t.shape), str(t.dtype), list(t.stride())]
               for name, t in expected.items()}
     identity = {
-        "schema": 1, "release": RELEASE, "pixal_commit": PIXAL_COMMIT,
+        "schema": 2, "format": "cpu-reference-contiguous-safetensors",
+        "release": RELEASE, "pixal_commit": PIXAL_COMMIT,
+        "target_bytes": sum(t.numel() * t.element_size() for t in expected.values()),
+        "tensor_count": len(expected),
         "torch": str(torch.__version__), "source": relative.as_posix(),
         "source_sha256": checkpoint["sha256"], "source_size": checkpoint["size"],
         "config_sha256": config["sha256"],
@@ -1073,8 +1141,12 @@ def converted_checkpoint_identity(weight_file, expected):
     return Path("/artifacts/converted-weights") / key, identity
 
 
-def find_converted_checkpoint(weight_file, expected, audit=False):
-    root, identity = converted_checkpoint_identity(weight_file, expected)
+def find_converted_checkpoint(weight_file, expected, verify_payload=False, identity_pair=None):
+    """Trust atomically published immutable receipts; full-hash on explicit audit/build only."""
+    """Validate content before loading; skip hashing only just after verified publication."""
+    root, identity = identity_pair or converted_checkpoint_identity(weight_file, expected)
+    if not converted_cache_eligible(identity):
+        return None
     try:
         receipt = json.loads((root / "receipt.json").read_text(encoding="utf-8"))
         if receipt["identity"] != identity or receipt["verified"] is not True:
@@ -1084,31 +1156,51 @@ def find_converted_checkpoint(weight_file, expected, audit=False):
             return None
         payload = root / f"{sha}.safetensors"
         size = receipt["size"]
-        if not isinstance(size, int) or not 0 < size < identity["source_size"] or payload.stat().st_size != size:
+        if not converted_payload_size_valid(size, identity) or payload.stat().st_size != size:
             return None
-        if audit and sha256_file(payload) != sha:
+        if verify_payload and sha256_file(payload) != sha:
+            print("CONVERTED_CACHE_HASH_MISMATCH", identity.get("source"), sha, flush=True)
             return None
         return payload
     except (OSError, ValueError, TypeError, KeyError):
         return None
 
 
-def prepare_converted_checkpoint(weight_file, expected, state):
+def publish_converted_checkpoint(root, identity, temporary):
+    """Publish verified content before its receipt. Never acknowledge partial data."""
+    size = temporary.stat().st_size
+    if not converted_payload_size_valid(size, identity):
+        raise RuntimeError("converted payload size outside verified layout or savings bound")
+    sha = sha256_file(temporary)
+    payload = root / f"{sha}.safetensors"
+    os.replace(temporary, payload)
+    artifacts.commit()
+    atomic_json(root / "receipt.json", {"identity": identity, "sha256": sha, "size": size,
+                                      "verified": True})
+    artifacts.commit()
+    return payload
+
+
+def prepare_converted_checkpoint(weight_file, expected, state, identity_pair=None):
     """Explicit one-time CPU-reference build; never overwrite the pinned originals."""
     import torch
     from safetensors import safe_open
     from safetensors.torch import save_file
 
-    root, identity = converted_checkpoint_identity(weight_file, expected)
-    target_size = sum(t.numel() * t.element_size() for t in expected.values())
-    savings = identity["source_size"] - target_size
-    if savings < max(128 * 2**20, identity["source_size"] // 10):
+    pair = identity_pair or converted_checkpoint_identity(weight_file, expected)
+    root, identity = pair
+    if not converted_cache_eligible(identity):
         return "not_worth_storing"
-    if find_converted_checkpoint(weight_file, expected, audit=True) is not None:
+    if find_converted_checkpoint(weight_file, expected, verify_payload=True, identity_pair=pair) is not None:
         return "already_prepared"
     if (sha256_file(weight_file) != identity["source_sha256"]
             or sha256_file(weight_file.with_suffix(".json")) != identity["config_sha256"]):
         raise RuntimeError("pinned checkpoint or config hash mismatch")
+    if set(state) != set(expected) or any(
+            tensor.device.type != "cpu" or tensor.shape != expected[name].shape
+            or tensor.dtype != expected[name].dtype or tensor.stride() != expected[name].stride()
+            for name, tensor in state.items()):
+        raise RuntimeError("cache builder did not receive exact CPU-reference layout")
     root.mkdir(parents=True, exist_ok=True)
     temporary = root / f".{uuid.uuid4().hex}.tmp"
     try:
@@ -1126,27 +1218,57 @@ def prepare_converted_checkpoint(weight_file, expected, state):
                 b = tensor.detach().contiguous().reshape(-1).view(torch.uint8)
                 if not torch.equal(a, b):
                     raise RuntimeError(f"converted checkpoint bytes differ: {name}")
-        sha = sha256_file(temporary)
-        size = temporary.stat().st_size
-        if identity["source_size"] - size < max(128 * 2**20, identity["source_size"] // 10):
-            return "not_worth_storing"
-        os.replace(temporary, root / f"{sha}.safetensors")
-        artifacts.commit()
-        atomic_json(root / "receipt.json", {"identity": identity, "sha256": sha, "size": size,
-                                          "verified": True})
-        artifacts.commit()
-        print("CONVERTED_CACHE_PUBLISHED", identity["source"], size, savings, flush=True)
+        payload = publish_converted_checkpoint(root, identity, temporary)
+        size = payload.stat().st_size
+        print("CONVERTED_CACHE_PUBLISHED", identity["source"], size,
+              identity["source_size"] - size, flush=True)
         return "prepared"
     finally:
         temporary.unlink(missing_ok=True)
 
 
-def materialize_checkpoint(weight_file, expected, mode, strict_dtype=False, prefetch=None):
+def verify_published_cache_receipts(events, cache_root=Path("/artifacts/converted-weights")):
+    """Reject stale build snapshots: durable receipts must still exist and agree."""
+    routes = [e for e in events if e["stage"] == "base"]
+    if len(routes) != 7:
+        raise RuntimeError("incomplete converted build receipts")
+    for event in routes:
+        info = event.get("cache", {})
+        if not info.get("eligible"):
+            if event.get("converted_cache") != "not_worth_storing":
+                raise RuntimeError("missing converted build eligibility")
+            continue
+        key, sha, size = info["key"], info["payload_sha256"], info["payload_bytes"]
+        if not all(isinstance(value, str) and re.fullmatch(r"[a-f0-9]{64}", value)
+                   for value in (key, sha)):
+            raise RuntimeError("invalid converted build provenance")
+        root = cache_root / key
+        try:
+            receipt = json.loads((root / "receipt.json").read_text(encoding="utf-8"))
+            identity = receipt["identity"]
+            identity_key = hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
+            valid = (identity_key == key and receipt["verified"] is True
+                     and receipt["sha256"] == sha and receipt["size"] == size
+                     and converted_payload_size_valid(size, identity)
+                     and (root / f"{sha}.safetensors").stat().st_size == size)
+        except (OSError, ValueError, TypeError, KeyError, AttributeError) as error:
+            raise RuntimeError(f"converted build snapshot has missing or invalid receipt: {event['label']}") from error
+        if not valid:
+            raise RuntimeError(f"converted build snapshot has stale receipt: {event['label']}")
+
+
+def materialize_checkpoint(weight_file, expected, mode, strict_dtype=False, prefetch=None,
+                           stream_direct=False, transfer=None):
     """Keep upstream target dtype/stride, with CPU, whole-GPU or streamed-GPU reads."""
     import torch
     from safetensors import safe_open
     from safetensors.torch import load_file
 
+    if stream_direct and mode != "gpu_stream":
+        raise ValueError("direct streaming requires gpu_stream")
+    if transfer is None:
+        transfer = {}
+    transfer.update(dict.fromkeys(TRANSFER_KEYS, 0))
     if mode == "fast":
         # Preserve the deployed CPU baseline exactly, including validation order.
         state = load_file(str(weight_file), device="cpu")
@@ -1182,18 +1304,44 @@ def materialize_checkpoint(weight_file, expected, mode, strict_dtype=False, pref
                     raise ValueError(f"checkpoint shape differs: {k}")
                 if strict_dtype and source.dtype != v.dtype:
                     raise ValueError(f"converted checkpoint dtype differs: {k}")
-                # Match the independent storage of the CPU -> CUDA reference.
-                # A safetensors view can otherwise retain checkpoint storage and
-                # a nonzero offset, even when its dtype and stride match.
+                same_dtype = source.dtype == v.dtype
+                same_stride = source.stride() == v.stride()
+                exact = same_dtype and same_stride
+                contiguous = source.is_contiguous() and v.is_contiguous()
+                # Keep independent, aligned target storage in every route.
                 target = torch.empty_strided(v.shape, v.stride(), dtype=v.dtype, device=device)
-                target.copy_(source)
+                # In the direct route safe_open maps CPU bytes. Exact-layout
+                # weights need one H2D copy into their final allocation, not
+                # an intermediate GPU tensor followed by a D2D copy.
+                # Preserve the validated CUDA cast/restride route otherwise.
+                direct = stream_direct and exact and contiguous
+                size = source.numel() * source.element_size()
+                target_size = v.numel() * v.element_size()
+                if direct:
+                    # Blocking copy: mapped source remains alive until DMA completes.
+                    target.copy_(source)
+                    transfer["direct_tensors"] += 1
+                    transfer["direct_bytes"] += size
+                    transfer["direct_target_bytes"] += target_size
+                else:
+                    if stream_direct:
+                        source = source.to(device=device)
+                    target.copy_(source)
+                    transfer["staged_tensors"] += 1
+                    transfer["staged_bytes"] += size
+                    transfer["staged_target_bytes"] += target_size
+                    # Mutually exclusive: dtype takes priority over layout.
+                    reason = "dtype" if not same_dtype else "layout" if not same_stride or not contiguous else "policy"
+                    transfer[f"{reason}_tensors"] += 1
+                    transfer[f"{reason}_bytes"] += size
                 state[k] = target
-                if source.dtype != v.dtype or source.stride() != v.stride():
-                    converted += 1
+                converted += int(not exact)
+                # Release each temporary before obtaining the next mapped tensor.
+                del source
 
     if mode == "gpu_stream":
         # One checkpoint tensor at a time; no full temporary GPU state dict.
-        with safe_open(str(weight_file), framework="pt", device=0) as handle:
+        with safe_open(str(weight_file), framework="pt", device="cpu" if stream_direct else 0) as handle:
             consume(handle.keys(), handle.get_tensor)
     else:
         # Pop as we bind: converted source tensors are no longer retained.
@@ -1225,7 +1373,69 @@ def audit_checkpoint(weight_file, model, expected):
                 raise RuntimeError(f"CPU/GPU weight parity mismatch: {key}")
 
 
-def load_exact_meta_model(models, path, kwargs, mode="fast", audit=False, prefetch=None):
+def materialize_with_cache(weight_file, expected, mode, audit=False, prefetch=None,
+                           converted_cache="off", stream_direct=False):
+    """Load verified derived weights when available; otherwise use the pinned source."""
+    import torch
+
+    cache_status = "off"
+    eligible = False
+    state = None
+    cached = None
+    transfer = {}
+    cache_info = {}
+    pair = None
+    if converted_cache != "off":
+        pair = converted_checkpoint_identity(weight_file, expected)
+        root, identity = pair
+        eligible = converted_cache_eligible(identity)
+        cache_info = {"key": root.name, "eligible": eligible,
+                      "source_bytes": identity["source_size"], "target_bytes": identity["target_bytes"],
+                      "tensor_count": identity["tensor_count"], "payload_bytes": 0,
+                      "payload_sha256": None, "verify_s": 0.0,
+                      "integrity_mode": "full_sha256" if audit or converted_cache == "build" else "immutable_receipt"}
+    if mode in GPU_LOAD_MODES and converted_cache == "read" and not eligible:
+        cache_status = "not_worth_storing"
+    elif mode in GPU_LOAD_MODES and converted_cache == "read":
+        from safetensors import SafetensorError
+
+        cache_status = "miss"
+        try:
+            checked_at = time.perf_counter()
+            cached = find_converted_checkpoint(weight_file, expected, verify_payload=audit, identity_pair=pair)
+            cache_info["verify_s"] = time.perf_counter() - checked_at
+            if cached is not None:
+                state, converted = materialize_checkpoint(cached, expected, mode, strict_dtype=True,
+                                                          stream_direct=stream_direct, transfer=transfer)
+                cache_info.update(payload_bytes=cached.stat().st_size, payload_sha256=cached.stem)
+                cache_status = "hit"
+        except (OSError, ValueError, KeyError, SafetensorError) as error:
+            # Cache I/O and format errors can recover. CUDA/runtime errors
+            # cannot be safely retried in the same context; let them fail.
+            if isinstance(error, torch.cuda.OutOfMemoryError):
+                raise
+            cached = None
+            state = None
+            cache_status = "fallback"
+            cache_info.update(payload_bytes=0, payload_sha256=None)
+            print("CONVERTED_CACHE_FALLBACK", weight_file.name, str(error)[:240], flush=True)
+    if cached is None:
+        state, converted = materialize_checkpoint(weight_file, expected, mode, prefetch=prefetch,
+                                                  stream_direct=stream_direct, transfer=transfer)
+    if mode == "fast" and converted_cache == "build":
+        cache_status = prepare_converted_checkpoint(weight_file, expected, state, identity_pair=pair)
+        if cache_info["eligible"]:
+            # The builder has just verified/hashed the content or an existing
+            # payload; do not read those gigabytes a second time.
+            published = find_converted_checkpoint(weight_file, expected, verify_payload=False, identity_pair=pair)
+            if published is None:
+                raise RuntimeError("converted checkpoint receipt missing after publication")
+            cache_info.update(payload_bytes=published.stat().st_size, payload_sha256=published.stem)
+    return state, converted, cache_status, cache_info, transfer
+
+
+def load_exact_meta_model(models, path, kwargs, mode="fast", audit=False, prefetch=None, converted_cache="off",
+                          stream_direct=False):
     """Skip overwritten initialization, preserving the original CPU copy semantics."""
     import torch
 
@@ -1254,29 +1464,13 @@ def load_exact_meta_model(models, path, kwargs, mode="fast", audit=False, prefet
     if (len(list(model.named_parameters(remove_duplicate=False))) != len(list(model.named_parameters()))
             or len(list(model.named_buffers(remove_duplicate=False))) != len(list(model.named_buffers()))):
         raise ValueError("tied parameters or buffers require upstream initialization")
-    cache_status = "off"
-    cached = None
-    if mode in GPU_LOAD_MODES and CONVERTED_CACHE == "read":
-        from safetensors import SafetensorError
-
-        cache_status = "miss"
-        try:
-            cached = find_converted_checkpoint(weight_file, expected, audit=audit)
-            if cached is not None:
-                state, converted = materialize_checkpoint(cached, expected, mode, strict_dtype=True)
-                cache_status = "hit"
-        except (OSError, ValueError, KeyError, TypeError, RuntimeError, SafetensorError) as error:
-            if isinstance(error, torch.cuda.OutOfMemoryError):
-                raise
-            cached = None
-            cache_status = "fallback"
-            print("CONVERTED_CACHE_FALLBACK", weight_file.name, str(error)[:240], flush=True)
-    if cached is None:
-        state, converted = materialize_checkpoint(weight_file, expected, mode, prefetch=prefetch)
-    if mode == "fast" and CONVERTED_CACHE == "build":
-        cache_status = prepare_converted_checkpoint(weight_file, expected, state)
+    state, converted, cache_status, cache_info, transfer = materialize_with_cache(
+        weight_file, expected, mode, audit=audit, prefetch=prefetch,
+        converted_cache=converted_cache, stream_direct=stream_direct)
     model.load_state_dict(state, strict=True, assign=True)
     model._modal_checkpoint_cache = cache_status
+    model._modal_checkpoint_cache_info = cache_info
+    model._modal_checkpoint_transfer = transfer
     if audit and mode in GPU_LOAD_MODES:
         audit_checkpoint(weight_file, model, expected)
     print("META_ASSIGN " + json.dumps({"model": Path(path).name, "mode": mode,
@@ -1645,17 +1839,36 @@ def acceptance_delivery_probe(run_id: str, action: str) -> dict:
 
 # 3. The model stays resident. The whole request runs inside one GPU container.
 @app.cls(
-    image=image, gpu=GPU, cpu=RESOURCE_CPU, memory=RESOURCE_MEMORY, timeout=1800, startup_timeout=1800,
+    image=image, gpu=GPU, cpu=CPU, memory=16384, timeout=1800, startup_timeout=1800,
     min_containers=0, max_containers=1, scaledown_window=60, block_network=True,
     enable_memory_snapshot=True, experimental_options={"enable_gpu_snapshot": True},
     volumes={"/data": model_store.with_mount_options(sub_path=SUBPATH, read_only=True),
              "/artifacts": artifacts},
 )
 class Sprint3DModel:
+    mode: str = modal.parameter(default=DEFAULT_MODE)
+    audit: bool = modal.parameter(default=False)
+    memory_profile: bool = modal.parameter(default=False)
+    cpu: int = modal.parameter(default=CPU)
+    memory_mib: int = modal.parameter(default=16384)
+    optimize_request: bool = modal.parameter(default=False)
+    retain_allocator: bool = modal.parameter(default=True)
+    converted_cache: str = modal.parameter(default="off")
+    aux_gpu: bool = modal.parameter(default=False)
+    student_gpu: bool = modal.parameter(default=False)
+    prefetch_base: bool = modal.parameter(default=False)
+    share_naf: bool = modal.parameter(default=False)
+    device_atlas: bool = modal.parameter(default=False)
+    stream_overlap: bool = modal.parameter(default=False)
+    gpu_texture_pack: bool = modal.parameter(default=False)
+    stream_direct: bool = modal.parameter(default=False)
+
     @modal.enter(snap=True)
     def load(self):
+        self.runtime = RuntimeConfig.from_instance(self)
         entered = time.perf_counter()
-        self.memory_stages = {"before_load": memory_sample()} if PROFILE_MEMORY else {}
+        self.source_sha256 = runtime_source_sha256()
+        self.memory_stages = {"before_load": memory_sample()} if self.runtime.memory_profile else {}
         self.kernel_cache = restore_kernel_seed()
         self.capture_id = uuid.uuid4().hex
         print("SNAP_CAPTURE_LOAD", self.capture_id, flush=True)
@@ -1665,17 +1878,17 @@ class Sprint3DModel:
         from sprint3d.config import Config
         from sprint3d.weights import WeightPaths
 
-        configure_process(threads=RESOURCE_CPU, autotune_cache="/tmp/flexgemm-autotune.json")
+        configure_process(threads=self.runtime.cpu, autotune_cache="/tmp/flexgemm-autotune.json")
         started = time.perf_counter()
         import torch
         if torch.cuda.get_device_capability() != (12, 0):
             raise RuntimeError(f"expected SM120, got {torch.cuda.get_device_capability()}")
         self.model, self.load_profile = load_profiled_model(
-            Config(threads=RESOURCE_CPU, attention_fallback="fa2"), WeightPaths.from_env(offline=True),
-            LOAD_MODE,
+            Config(threads=self.runtime.cpu, attention_fallback="fa2"), WeightPaths.from_env(offline=True),
+            self.runtime,
         )
         self.load_s = time.perf_counter() - started
-        if PROFILE_MEMORY:
+        if self.runtime.memory_profile:
             self.memory_stages["after_load"] = memory_sample()
         if self.model.info.get("fast_attention_backend") != "flash_attn":
             raise RuntimeError("RTX PRO 6000 requires the upstream FA2 backend")
@@ -1692,7 +1905,7 @@ class Sprint3DModel:
             self.warmup_timings = result["timings"]
         torch.cuda.synchronize()
         torch.cuda.empty_cache()
-        if PROFILE_MEMORY:
+        if self.runtime.memory_profile:
             self.memory_stages["after_warmup"] = memory_sample()
         self.enter_s = time.perf_counter() - entered
         print("SNAP_CAPTURE_READY", self.capture_id, "load_s", self.load_s,
@@ -1706,14 +1919,14 @@ class Sprint3DModel:
             if self.load_profile.get("naf_shared"):
                 from sprint3d.stages.conditioning import SharedConditioning
                 stack.enter_context(patch.object(SharedConditioning, "__enter__", enter_shared_naf))
-            if LOAD_MODE in GPU_LOAD_MODES and OPTIMIZE_REQUEST:
+            if self.runtime.mode in GPU_LOAD_MODES and self.runtime.optimize_request:
                 from modal_mesh import mesh_optimizations
                 mesh_stats = stack.enter_context(mesh_optimizations(
-                    device_atlas=DEVICE_ATLAS, stream_overlap=STREAM_OVERLAP,
-                    gpu_texture_pack=GPU_TEXTURE_PACK, audit=LOAD_AUDIT and not warmup))
+                    device_atlas=self.runtime.device_atlas, stream_overlap=self.runtime.stream_overlap,
+                    gpu_texture_pack=self.runtime.gpu_texture_pack, audit=self.runtime.audit and not warmup))
                 result = run_gpu_pipeline(self.model, image_path, output_path, object_id, seed, work_dir,
                                           dump_dir=dump_dir,
-                                          retain_cache=RETAIN_ALLOCATOR and not warmup and not LOAD_AUDIT)
+                                          retain_cache=self.runtime.retain_allocator and not warmup and not self.runtime.audit)
                 result["stats"]["mesh_runtime"] = mesh_stats
                 return result
             return self.model.run(image_path, output_path, object_id=object_id, seed=seed,
@@ -1724,18 +1937,17 @@ class Sprint3DModel:
         # These values must be unique to the live container, not the snapshot.
         self.instance_id = uuid.uuid4().hex
         self.request_index = 0
-        self.post_enter_memory = memory_sample() if PROFILE_MEMORY else {}
+        self.post_enter_memory = memory_sample() if self.runtime.memory_profile else {}
+        if self.runtime.converted_cache == "build":
+            artifacts.reload()
+            verify_published_cache_receipts(self.load_profile["events"])
         print("SNAP_POST_ENTER", self.capture_id, self.instance_id, flush=True)
 
     @modal.method()
     def runtime_identity(self):
-        return {"experiment": {"mode": LOAD_MODE, "audit": LOAD_AUDIT, "memory_profile": PROFILE_MEMORY,
-                               "cpu": RESOURCE_CPU, "memory_mib": RESOURCE_MEMORY},
-                "runtime_policy": {"optimize_request": OPTIMIZE_REQUEST, "retain_allocator": RETAIN_ALLOCATOR,
-                                   "converted_cache": CONVERTED_CACHE, "aux_gpu": AUX_GPU, "student_gpu": STUDENT_GPU,
-                                   "prefetch_base": PREFETCH_BASE, "share_naf": SHARE_NAF,
-                                   "device_atlas": DEVICE_ATLAS, "stream_overlap": STREAM_OVERLAP,
-                                   "gpu_texture_pack": GPU_TEXTURE_PACK},
+        return {"source_sha256": self.source_sha256,
+                "experiment": self.runtime.experiment(),
+                "runtime_policy": self.runtime.policy(),
                 "instance_id": self.instance_id, "capture_id": self.capture_id,
                 "load_profile_mode": self.load_profile["mode"]}
 
@@ -1803,7 +2015,7 @@ class Sprint3DModel:
                     input_prepare_mode = "png_normalized"
             output = stage / "output.glb"
             started = time.perf_counter()
-            dump_dir = root / "parity" if LOAD_AUDIT else None
+            dump_dir = root / "parity" if self.runtime.audit else None
             stage_trace = None
             if dump_dir is not None:
                 with trace_parity_stages() as stage_trace:
@@ -1833,16 +2045,11 @@ class Sprint3DModel:
                 "input_prepare_mode": input_prepare_mode,
                 "enter_s": self.enter_s, "kernel_cache": self.kernel_cache,
                 "snapshot_capture_id": self.capture_id, "snapshot_warmup_s": self.snapshot_warmup_s,
+                "source_sha256": self.source_sha256,
                 "load_profile": self.load_profile,
                 "warmup_timings": self.warmup_timings,
-                "runtime_policy": {"optimize_request": OPTIMIZE_REQUEST,
-                                   "retain_allocator": RETAIN_ALLOCATOR,
-                                   "converted_cache": CONVERTED_CACHE,
-                                   "aux_gpu": AUX_GPU, "student_gpu": STUDENT_GPU, "prefetch_base": PREFETCH_BASE,
-                                   "share_naf": SHARE_NAF, "device_atlas": DEVICE_ATLAS,
-                                   "stream_overlap": STREAM_OVERLAP, "gpu_texture_pack": GPU_TEXTURE_PACK},
-                "experiment": {"mode": LOAD_MODE, "audit": LOAD_AUDIT, "memory_profile": PROFILE_MEMORY,
-                               "cpu": RESOURCE_CPU, "memory_mib": RESOURCE_MEMORY},
+                "runtime_policy": self.runtime.policy(),
+                "experiment": self.runtime.experiment(),
                 "delivery_timings": {
                     "input_validation_sha256_s": validated - request_started,
                     "volume_reload_s": reloaded - validated if reload_volume else 0.0,
@@ -1851,7 +2058,7 @@ class Sprint3DModel:
                     "artifact_copy_s": 0.0,
                 },
             }
-            if PROFILE_MEMORY:
+            if self.runtime.memory_profile:
                 report["memory"] = {"capture": self.memory_stages, "post_enter": self.post_enter_memory,
                                     "after_pipeline": memory_sample()}
             if dump_dir is not None:
@@ -1899,7 +2106,7 @@ class Sprint3DModel:
         print(f"smoke image: {sample.name}", flush=True)
         result = self._generate(sample.read_bytes(), job_id, seed, reload_volume=reload_volume,
                                 defer_commit=defer_commit, smoke_sample=sample.name)
-        if PROFILE_MEMORY and "memory" in result:
+        if self.runtime.memory_profile and "memory" in result:
             result["memory"]["after_glb_validation"] = memory_sample()
         if not defer_commit:
             self._log_smoke(result)
@@ -1916,7 +2123,7 @@ class Sprint3DModel:
         return self._smoke_sample(self._samples()[0], job_id, seed)
 
     @modal.method()
-    def benchmark(self, batch_id: str, same: int = 6, varied: int = 10, seed: int = 0) -> list:
+    def benchmark(self, batch_id: str, same: int = 6, varied: int = 10, seed: int = 0, return_receipt: bool = False):
         # One remote call, one model instance, fresh job IDs, no result-cache hits.
         validate_job_id(batch_id)
         if not 1 <= same <= 10 or not 0 <= varied <= 10:
@@ -1953,7 +2160,48 @@ class Sprint3DModel:
             print(json.dumps({"benchmark_index": i, "group": result["benchmark_group"],
                               "sample": result["smoke"]["sample"], "timings": result["timings"],
                               "delivery": result["delivery_timings"]}), flush=True)
-        return results
+        return publish_benchmark_receipt(batch_id, results) if return_receipt else results
+
+
+def benchmark_receipt_path(batch_id: str) -> str:
+    return f".acceptance/benchmark-reports/{validate_job_id(batch_id)}.json"
+
+
+def publish_benchmark_receipt(batch_id: str, results: list, root=Path("/artifacts")) -> dict:
+    """Keep large benchmark diagnostics off the network-isolated GPU RPC."""
+    relative = benchmark_receipt_path(batch_id)
+    path = root / relative
+    path.parent.mkdir(parents=True, exist_ok=True)
+    atomic_json(path, {"batch_id": batch_id, "results": results})
+    receipt = {"batch_id": batch_id, "path": relative,
+               "size": path.stat().st_size, "sha256": sha256_file(path)}
+    artifacts.commit()
+    return receipt
+
+
+def read_benchmark_receipt(receipt: dict, batch_id: str) -> list:
+    relative = benchmark_receipt_path(batch_id)
+    size = receipt.get("size")
+    if (receipt.get("batch_id") != batch_id or receipt.get("path") != relative
+            or not isinstance(size, int) or not 0 < size <= 256 * 1024 * 1024
+            or not re.fullmatch(r"[a-f0-9]{64}", receipt.get("sha256", ""))):
+        raise ValueError("invalid benchmark receipt")
+    data = bytearray()
+    digest = hashlib.sha256()
+    for chunk in artifacts.read_file(relative):
+        if len(data) + len(chunk) > size:
+            raise RuntimeError("benchmark report exceeds receipt size")
+        data.extend(chunk)
+        digest.update(chunk)
+    if len(data) != size or digest.hexdigest() != receipt["sha256"]:
+        raise RuntimeError("benchmark report integrity mismatch")
+    value = json.loads(data)
+    results = value.get("results")
+    if value.get("batch_id") != batch_id or not isinstance(results, list) or not results:
+        raise RuntimeError("invalid benchmark report")
+    if any(row.get("job_id") != f"{batch_id}_{i:02d}" for i, row in enumerate(results)):
+        raise RuntimeError("benchmark job identities do not match receipt")
+    return results
 
 
 # 4. Local CLI: SDK only, no ML/CUDA packages.
@@ -2025,12 +2273,13 @@ def download_result(result: dict, output: str, submitted: float) -> dict:
 
 @app.local_entrypoint()
 def main(image_path: str = "", output: str = "outputs", seed: int = 0, count: int = 1,
-         same: int = 0, varied: int = 0, download_workers: int = 4, deployed: bool = False):
+         same: int = 0, varied: int = 0, download_workers: int = 4, deployed: bool = False, mode: str = ""):
     if not 1 <= download_workers <= 8:
         raise ValueError("download_workers must be between 1 and 8")
     if not 1 <= count <= 100:
         raise ValueError("count must be between 1 and 100")
-    model = modal.Cls.from_name("modal-sprint3d", "Sprint3DModel")() if deployed else Sprint3DModel()
+    model_class = modal.Cls.from_name(APP_NAME, "Sprint3DModel") if deployed else Sprint3DModel
+    model = bind_runtime(model_class, RuntimeConfig(mode=mode)) if mode else model_class()
     submitted = time.perf_counter()
     if same:
         if image_path or count != 1:
