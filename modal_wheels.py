@@ -286,7 +286,10 @@ def kernel_cache_key() -> str:
         "native_key": native_key(), "native_urls": published_urls(),
         "runtime": [GPU, GPU_ARCH, CLOUD_PYTHON, CUDA_IMAGE, TORCH_UPGRADE, FA2_WHEEL,
                     NATTEN_WHEEL, NVDIFFRAST_WHEEL, COMMUNITY_WHEELS],
-        "adapter_runtime": [line for line in adapter.splitlines()
+        # CPU thread count 4/8 shares the validated GPU kernel seed.
+        # Keep the original key for existing immutable cache artifacts.
+        "adapter_runtime": ["CPU = 8" if line in ("CPU = 4", "CPU = 8") else line
+                            for line in adapter.splitlines()
                             if line.startswith(("PIXAL_COMMIT =", "NAF_COMMIT =", "CPU ="))],
         "image_recipe": digest(recipe.encode()),
         "sources": {p.relative_to(ROOT).as_posix(): digest(p.read_bytes().replace(b"\r\n", b"\n"))
