@@ -382,6 +382,89 @@ The existing Modal CLI retains ephemeral execution for development; pass
 create a snapshot; actual restoration performance depends on scheduling
 and snapshot availability, and new input shapes can still incur tuning.
 
+## Profiled model initialization and frozen DINOv3 reuse
+
+The pinned upstream pipeline loads seven base models serially, constructs four
+independent DINOv3 backbones and then loads the student adapters. Startup
+instrumentation and the validated shared-backbone path are confined to
+the Modal adapter. No upstream Python or weight file was changed.
+
+Independent container baseline and shared-backbone experiment:
+https://modal.com/apps/huaianer/main/ap-lSDQIpoda4U3jF7prui5P6
+
+| Stage / metric | Baseline | Shared DINOv3 |
+| --- | ---: | ---: |
+| Total load (s) | 73.603689 | 74.395622 |
+| Pixal3D init_pipeline (s) | 57.961889 | 63.236210 |
+| Student checkpoint reads (s) | 5.195621 | 2.435135 |
+| DINOv3 instances | 4 | 1 |
+| Resident allocated GPU bytes | 22853896704 | 19216339968 |
+| 11_img.png e2e (s) | 27.161002 | 26.813847 |
+| 12_img.png e2e (s) | 9.114442 | 9.264038 |
+
+Both modes produced two valid 4K PBR GLBs, with all four local downloads
+passing SHA-256. For each input, camera, structure/HR token counts,
+resolution, and decoded source face counts matched. Final atlas/mesh
+simplification is not byte-deterministic. A visual/latent parity claim
+requires additional tests. Shared backbone saves 3.39 GiB of allocated
+resident memory, not a proven startup speedup. Snapshot restore timing
+must be revalidated on the new adapter before deploying.
+
+The four 1.3B flow loads totalled 47.330457 s in the baseline. LoRA folding
+was just 0.425271 s, so generating multi-GB folded checkpoint copies is
+not justified. A strict meta-device assignment attempt rejected six
+checkpoint contracts on dtype/layout differences and safely fell back.
+The revised loader preserves the original CPU copy dtype and stride via
+explicit copy_ for mismatching tensors. A real 5,359,822,584-byte structure
+flow checkpoint was tested on GPU: upstream load 11.298099 s (constructor
+8.998417 s) versus meta/CPU assign and transfer 1.529379 s. All 701 state
+tensors matched exactly in value, shape, dtype and stride; 480 required
+conversion. This was a same-container sequential probe and can benefit
+from filesystem caching.
+
+Meta V2 loaded all seven models but failed real inference because
+SparseRotaryPositionEmbedder.freqs is an ordinary unregistered tensor.
+V3 invokes the pinned original sparse RoPE constructor on CPU and audits
+model parameters, buffers and ordinary tensor/container attributes for
+remaining meta tensors, falling back to the upstream loader on a
+contract mismatch. No upstream source is modified.
+
+V3 independent container:
+https://modal.com/apps/huaianer/main/ap-ocVdU3ft1al9RuIlNVV1yU
+
+| Metric | Baseline | V3 fast |
+| --- | ---: | ---: |
+| Base model loads (sum, s) | 52.314 | 17.5484756 |
+| Total model load (s) | 73.603689 | 43.684084 |
+| Resident GPU bytes | 22853896704 | 19216339968 |
+| 11_img.png e2e (s) | 27.161002 | 27.172121 |
+| 12_img.png e2e (s) | 9.114442 | 9.522744 |
+
+All seven base checkpoints used the exact-assignment route, no fallback.
+Both V3 GLBs passed the original quality checks and local SHA-256.
+Camera, structure/HR tokens, resolution and decoded source mesh counts
+match baseline for both inputs. This is not a claim of bitwise latent or
+visual parity; the final remeshed GLBs are not deterministic.
+Default adapter load mode is now fast; the deployed service is unchanged
+until the new production deployment is activated. Retain full GLB warmup, GPU snapshot
+and 60-second idle window. No new storage or persistent service is
+required. Parallel loading, direct GPU assignment, reduced warmup and
+alternative idle windows have not been validated and are not enabled.
+The large constructor optimization is preferable to introducing
+unmeasured read concurrency or pre-folded weight copies.
+
+### Fast loader snapshot trial
+
+Two independent single-use containers generated valid GLBs and passed local
+SHA-256. Load times were 36.993471 and 23.848147 s, warmup 27.443491 and
+27.045648 s, capture initialization 68.037282 and 53.825297 s, inference
+7.327648 and 7.666194 s. Capture IDs differed: the second request created
+another snapshot rather than restoring the first. Snapshot reuse is not
+certified by this trial. Production retains normal reusable containers,
+GPU snapshots, full warmup and the 60-second idle window. Validate actual
+production restoration separately. The temporary deployment was stopped
+by the trial cleanup.
+
 ## Local SDK
 
 PowerShell (from the repository root):

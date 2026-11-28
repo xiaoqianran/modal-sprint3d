@@ -32,6 +32,8 @@ from modal_wheels import (
 )
 CPU = 8
 MAX_IMAGE_BYTES = 20 * 1024 * 1024
+# Exact checkpoint assignment + shared frozen DINOv3 passed two real GLB smoke tests.
+LOAD_MODE = "fast"
 # Only promote an immutable seed after exact-runtime cross-container validation.
 KERNEL_CACHE_SEED = {'key': '4d47fc6c92c29fb60b8e96cc252b136ff488c5e245605ae0da0f46ceb2e64ea9', 'sha256': '269f71d9052dbdf4f04e8d7c957f95e0923e0ed562869d5585c23c77dd9a9ba1'}
 CACHE_NAMES = ("sprint3d-triton", "sprint3d-cuda", "flexgemm-autotune.json")
@@ -402,6 +404,189 @@ def restore_kernel_seed() -> dict:
     return status
 
 
+def load_profiled_model(config, weights, mode="baseline"):
+    """Measure upstream loading; experimental accelerations are scoped to startup."""
+    from contextlib import ExitStack
+    from functools import wraps
+    from unittest.mock import patch
+
+    import torch
+    from sprint3d.pipeline import Sprint3D
+
+    if mode not in ("baseline", "shared", "fast"):
+        raise ValueError(f"unknown load mode {mode}")
+    started = time.perf_counter()
+    weights.apply_environment()
+    source = str(weights.source_dir())
+    if source not in sys.path:
+        sys.path.insert(0, source)
+    cache_path = os.environ.get("FLEX_GEMM_AUTOTUNE_CACHE_PATH")
+    import flex_gemm
+    import inference
+    if cache_path:
+        os.environ["FLEX_GEMM_AUTOTUNE_CACHE_PATH"] = cache_path
+    else:
+        os.environ.pop("FLEX_GEMM_AUTOTUNE_CACHE_PATH", None)
+    from pixal3d import models
+    from pixal3d.trainers.flow_matching.mixins.image_conditioned_proj import DINOv3ViTModel
+    from sprint3d.students import load as student_load, fold as student_fold
+    from sprint3d.stages import conditioning
+
+    events = []
+    shared = {}
+    bootstrap_s = time.perf_counter() - started
+    original_base = models.from_pretrained
+    original_dino = DINOv3ViTModel.from_pretrained
+
+    def record(stage, label, tick, **details):
+        event = {"stage": stage, "label": label, "seconds": time.perf_counter() - tick, **details}
+        events.append(event)
+        print("LOAD_STAGE " + json.dumps(event), flush=True)
+
+    def timed(stage, fn):
+        @wraps(fn)
+        def run(*args, **kwargs):
+            tick = time.perf_counter()
+            result = fn(*args, **kwargs)
+            if torch.cuda.is_initialized():
+                torch.cuda.synchronize()
+            record(stage, getattr(fn, "__name__", stage), tick)
+            return result
+        return run
+
+    def base(path, **kwargs):
+        tick = time.perf_counter()
+        if mode == "fast":
+            try:
+                model = load_exact_meta_model(models, path, kwargs)
+            except (ValueError, RuntimeError, TypeError, NotImplementedError, OSError) as error:
+                if isinstance(error, torch.cuda.OutOfMemoryError):
+                    raise
+                record("meta_rejected", Path(path).name, tick, reason=str(error)[:240])
+            else:
+                torch.cuda.synchronize()
+                record("base", Path(path).name, tick, route="meta_assign")
+                return model
+        model = original_base(path, **kwargs)
+        record("base", Path(path).name, tick, route="upstream")
+        return model
+
+    def dino(cls, *args, **kwargs):
+        tick = time.perf_counter()
+        # The pinned local encoder has one immutable model path and no loading overrides.
+        eligible = (mode != "baseline" and len(args) == 1 and not kwargs
+                    and Path(str(args[0])).resolve() == (weights.root_dir() / "dinov3").resolve())
+        key = str(args[0]) if eligible else None
+        hit = key is not None and key in shared
+        model = shared[key] if hit else original_dino(*args, **kwargs)
+        if eligible and not hit:
+            model.eval().requires_grad_(False)
+            shared[key] = model
+        record("dinov3", str(args[0]) if args else "encoder", tick, reused=hit)
+        return model
+
+    with ExitStack() as stack:
+        stack.enter_context(patch.object(models, "from_pretrained", base))
+        stack.enter_context(patch.object(DINOv3ViTModel, "from_pretrained", classmethod(dino)))
+        for module, name, label in (
+            (inference, "init_pipeline", "pipeline"),
+            (inference, "load_moge_model", "moge"),
+            (student_load, "load_release", "students_read"),
+            (student_fold, "fold_lora", "lora_fold"),
+            (conditioning, "verify_shared_weights", "verify_conditioning"),
+        ):
+            stack.enter_context(patch.object(module, name, timed(label, getattr(module, name))))
+        model = Sprint3D.load(config, weights)
+    torch.cuda.synchronize()
+    extractors = conditioning.extractors_of(model.pipe)
+    ids = {id(extractor.model) for _, extractor in extractors}
+    if mode != "baseline" and len(ids) != 1:
+        raise RuntimeError("expected one pinned DINOv3 backbone")
+    if any(extractor.model.training or any(p.requires_grad for p in extractor.model.parameters())
+           for _, extractor in extractors):
+        raise RuntimeError("DINOv3 must remain frozen and in eval mode")
+    profile = {"mode": mode, "total_s": time.perf_counter() - started, "bootstrap_s": bootstrap_s,
+               "pipeline_load_s": model.info.get("pipeline_load_s"),
+               "students_load_s": model.info.get("students_load_s"),
+               "dino_instances": len(ids), "extractors": len(extractors), "events": events,
+               "resident_allocated_bytes": torch.cuda.memory_allocated(),
+               "resident_reserved_bytes": torch.cuda.memory_reserved(),
+               "peak_allocated_bytes": torch.cuda.max_memory_allocated()}
+    print("LOAD_PROFILE " + json.dumps(profile), flush=True)
+    return model, profile
+
+
+def load_exact_meta_model(models, path, kwargs):
+    """Skip overwritten initialization, preserving the original CPU copy semantics."""
+    import torch
+    from safetensors.torch import load_file
+
+    config_file = Path(str(path) + ".json")
+    weight_file = Path(str(path) + ".safetensors")
+    if not config_file.is_file() or not weight_file.is_file():
+        raise ValueError("not a local pinned checkpoint")
+    config = json.loads(config_file.read_text(encoding="utf-8"))
+    from unittest.mock import patch
+    from pixal3d.modules.sparse.attention.rope import SparseRotaryPositionEmbedder
+
+    # The pinned sparse RoPE stores freqs as an ordinary Tensor, not a
+    # registered buffer. Preserve its small, deterministic CPU constructor.
+    rope_init = SparseRotaryPositionEmbedder.__init__
+
+    def cpu_rope(self, *args, **kw):
+        with torch.device("cpu"):
+            rope_init(self, *args, **kw)
+
+    with patch.object(SparseRotaryPositionEmbedder, "__init__", cpu_rope), torch.device("meta"):
+        model = getattr(models, config["name"])(**config["args"], **kwargs)
+    expected = model.state_dict()
+    # Nonpersistent buffers cannot be reconstructed by assigning a checkpoint.
+    if any(name not in expected for name, _ in model.named_buffers()):
+        raise ValueError("nonpersistent buffer requires upstream initialization")
+    if (len(list(model.named_parameters(remove_duplicate=False))) != len(list(model.named_parameters()))
+            or len(list(model.named_buffers(remove_duplicate=False))) != len(list(model.named_buffers()))):
+        raise ValueError("tied parameters or buffers require upstream initialization")
+    state = load_file(str(weight_file), device="cpu")
+    if set(state) != set(expected):
+        raise ValueError("checkpoint keys do not match the full model")
+    if any(state[k].shape != v.shape for k, v in expected.items()):
+        raise ValueError("checkpoint shape differs from upstream initialization")
+    converted = 0
+    with torch.no_grad():
+        for k, v in expected.items():
+            source = state[k]
+            if source.dtype == v.dtype and source.stride() == v.stride():
+                continue
+            # load_state_dict(assign=False) copies into the initialized target
+            # dtype and layout. Match it rather than assigning checkpoint dtype.
+            target = torch.empty_strided(v.shape, v.stride(), dtype=v.dtype, device="cpu")
+            target.copy_(source)
+            state[k] = target
+            converted += 1
+    model.load_state_dict(state, strict=True, assign=True)
+    print("META_ASSIGN " + json.dumps({"model": Path(path).name,
+          "tensors": len(state), "converted": converted}), flush=True)
+    if any(t.is_meta for t in (*model.parameters(), *model.buffers())):
+        raise ValueError("unmaterialized parameter or buffer")
+    # Audit ordinary attributes too. Do not silently accept another
+    # constructor-created tensor that a checkpoint does not materialize.
+    def has_meta(value, seen):
+        if isinstance(value, torch.Tensor):
+            return value.is_meta
+        if id(value) in seen:
+            return False
+        if isinstance(value, (tuple, list, dict, set)):
+            seen.add(id(value))
+            return any(has_meta(v, seen) for v in (value.values() if isinstance(value, dict) else value))
+        return False
+
+    for name, module in model.named_modules():
+        for attr, value in vars(module).items():
+            if has_meta(value, set()):
+                raise ValueError(f"unmaterialized attribute {name}.{attr}")
+    return model
+
+
 # 3. The model stays resident. The whole request runs inside one GPU container.
 @app.cls(
     image=image, gpu=GPU, cpu=CPU, memory=65536, timeout=1800, startup_timeout=1800,
@@ -419,7 +604,7 @@ class Sprint3DModel:
         print("SNAP_CAPTURE_LOAD", self.capture_id, flush=True)
         if not weights_ready(Path("/data")):
             raise RuntimeError("weights not prepared or incomplete; run prepare_weights first")
-        from sprint3d.pipeline import Sprint3D, configure_process
+        from sprint3d.pipeline import configure_process
         from sprint3d.config import Config
         from sprint3d.weights import WeightPaths
 
@@ -428,8 +613,9 @@ class Sprint3DModel:
         import torch
         if torch.cuda.get_device_capability() != (12, 0):
             raise RuntimeError(f"expected SM120, got {torch.cuda.get_device_capability()}")
-        self.model = Sprint3D.load(
+        self.model, self.load_profile = load_profiled_model(
             Config(threads=CPU, attention_fallback="fa2"), WeightPaths.from_env(offline=True),
+            LOAD_MODE,
         )
         self.load_s = time.perf_counter() - started
         if self.model.info.get("fast_attention_backend") != "flash_attn":
@@ -525,6 +711,7 @@ class Sprint3DModel:
                 "input_prepare_mode": input_prepare_mode,
                 "enter_s": self.enter_s, "kernel_cache": self.kernel_cache,
                 "snapshot_capture_id": self.capture_id, "snapshot_warmup_s": self.snapshot_warmup_s,
+                "load_profile": self.load_profile,
                 "delivery_timings": {
                     "input_validation_sha256_s": validated - request_started,
                     "volume_reload_s": reloaded - validated,
