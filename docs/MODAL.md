@@ -340,9 +340,12 @@ the same capture ID (c5fb945a957c4865859dc18115efc3aa) with a different
 post-restore instance ID. Platform logs show restore at 16:45:24 and
 post-enter at 16:45:45 local log time (about 21 s); full second remote call
 wall 80.964640 s includes scheduling and delivery, inference 7.519843 s.
-Both GLBs passed remote and local verification. The initial snapshot is
-expensive, and cross-worker coverage and end-to-end latency need further
-measurement before default activation. See outputs/snapshot-trial-20261128.
+The third independent container again restored the same capture ID. Remote
+call wall time was 36.488873 s, inference 7.719965 s, and remote processing
+9.646995 s. All three GLBs passed remote and local verification, and the
+temporary deployment was stopped. The initial snapshot is expensive, and
+cross-worker coverage and end-to-end latency need further measurement
+before default activation. See outputs/snapshot-trial-20261128.
 
 ## Local SDK
 
