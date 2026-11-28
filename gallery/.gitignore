@@ -1,0 +1,8 @@
+node_modules/
+dist/
+dist-local/
+__pycache__/
+coverage/
+playwright-report/
+test-results/
+.wrangler/

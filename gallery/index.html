@@ -1,0 +1,131 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <meta name="description" content="Sprint3D cloud asset gallery — read-only HF archive and real-time 3D inspection.">
+  <title>Sprint3D · Digital Asset Archive</title>
+</head>
+<body>
+  <header class="masthead">
+    <div class="brand">
+      <div class="brand-mark" aria-hidden="true">◇</div>
+      <div><span class="eyebrow">DIGITAL ASSET ARCHIVE</span><h1>Sprint3D<span class="accent">.</span></h1></div>
+    </div>
+    <div class="header-actions">
+      <span class="connection"><span class="dot"></span><span id="connection">Manual</span></span>
+      <label class="toggle"><input id="live" type="checkbox"> 实时更新</label>
+      <button id="refresh" type="button">刷新作品</button>
+      <a id="bucket-link" target="_blank" rel="noopener noreferrer" class="button">HF Bucket ↗</a>
+    </div>
+  </header>
+  <main class="workspace">
+    <aside class="collection panel" aria-label="作品库">
+      <div class="panel-heading"><span class="eyebrow">01 / COLLECTION</span><h2>云端作品</h2></div>
+      <label class="field-label" for="scope">归档空间</label>
+      <select id="scope"><option value="sprint3d">正式作品</option></select>
+      <label class="field-label" for="search">搜索任务 ID</label>
+      <input id="search" type="search" placeholder="Search job ID" autocomplete="off">
+      <div class="list-toolbar"><span id="count">—</span><span>最近上传优先</span></div>
+      <p id="list-status" class="status" role="status" aria-live="polite">正在读取作品列表…</p>
+      <div id="jobs" class="jobs" aria-label="任务列表"></div>
+      <button id="more" type="button" hidden>加载更多</button>
+      <div class="collection-footer">只读取已发布的任务索引。选择作品后才传输 GLB。</div>
+    </aside>
+
+    <section class="stage panel" id="stage" aria-label="实时三维视图">
+      <div class="stage-toolbar">
+        <div class="modes" aria-label="渲染模式">
+          <button data-mode="pbr" type="button" aria-pressed="true">PBR</button>
+          <button data-mode="clay" type="button" aria-pressed="false">白模</button>
+          <button data-mode="wire" type="button" aria-pressed="false">线框</button>
+          <button data-mode="normal" type="button" aria-pressed="false">法线</button>
+        </div>
+        <div class="stage-actions">
+          <button id="reset" type="button">复位</button>
+          <button id="fullscreen" type="button">全屏</button>
+        </div>
+      </div>
+      <div class="viewport-wrap">
+        <div id="viewport"></div>
+        <div id="overlay" class="overlay" role="status" aria-live="polite">
+          <div class="empty-mark" aria-hidden="true">◇</div>
+          <strong id="overlay-title">选择一个云端作品</strong>
+          <span id="overlay-detail">No GLB is loaded until you select an asset.</span>
+          <progress id="progress" max="100" value="0" hidden></progress>
+          <button id="retry" type="button" hidden>重试加载</button>
+        </div>
+        <div id="context-status" class="context-status" role="alert" hidden></div>
+      </div>
+      <div class="stage-footer">
+        <span><span class="dot"></span> LOCAL GPU / SINGLE VIEWER</span>
+        <span id="view-status">未加载作品</span>
+        <span id="frame-status" class="frame-status">按需渲染</span>
+        <span class="interaction-hint">拖动旋转 · 滚轮缩放 · 右键平移</span>
+      </div>
+    </section>
+
+    <aside class="inspector panel" aria-label="模型属性">
+      <div class="panel-heading"><span class="eyebrow">02 / INSPECTOR</span><h2>作品详情</h2></div>
+      <dl id="metadata" class="facts"><dt>状态</dt><dd>尚未选择作品</dd></dl>
+      <div class="section-heading">VIEW SETTINGS</div>
+      <label class="toggle"><input id="grid" type="checkbox" checked> 地面网格</label>
+      <label class="toggle"><input id="rotate" type="checkbox"> 自动旋转</label>
+      <label class="field-label" for="camera">视角</label>
+      <select id="camera">
+        <option value="perspective">Perspective · 透视</option>
+        <option value="front">Front · 正视</option>
+        <option value="side">Side · 侧视</option>
+        <option value="top">Top · 顶视</option>
+      </select>
+      <label class="field-label" for="lighting">光照与色调</label>
+      <select id="lighting">
+        <option value="studio">Studio · 材质展示</option>
+        <option value="neutral">Neutral · 中性色调</option>
+        <option value="cinematic">Cinematic · 电影感</option>
+      </select>
+      <label class="field-label" for="quality">交互渲染分辨率</label>
+      <select id="quality">
+        <option value="auto">Auto · 自适应</option>
+        <option value="full">Full · 高质量</option>
+        <option value="low">Low · 省资源</option>
+      </select>
+      <label class="field-label" for="transport">模型传输</label>
+      <select id="transport">
+        <option value="auto">Auto · HF 优先，失败回退</option>
+        <option value="hf">HF · 直连</option>
+        <option value="cloudflare">Cloudflare · 边缘代理</option>
+      </select>
+      <label class="field-label" for="background">背景</label>
+      <select id="background">
+        <option value="#24272b">Graphite</option>
+        <option value="#14171b">Obsidian</option>
+        <option value="#b8b4aa">Warm stone</option>
+        <option value="#ebebe7">Porcelain</option>
+        <option value="#2c333e">Slate</option>
+      </select>
+      <label class="field-label" for="exposure">曝光 <output id="exposure-value">1.00</output></label>
+      <input id="exposure" type="range" min="0.3" max="2.5" step="0.05" value="1">
+      <div class="inspector-actions">
+        <button id="share" type="button" disabled>复制作品链接</button>
+        <button id="screenshot" type="button" disabled>导出 PNG 截图</button>
+        <a id="original" class="button primary" aria-disabled="true" target="_blank" rel="noopener noreferrer">打开 / 下载原件 ↗</a>
+      </div>
+      <details id="diagnostics" class="diagnostics">
+        <summary>PERFORMANCE / 性能诊断</summary>
+        <div class="diagnostic-heading">LOAD PIPELINE</div>
+        <dl id="load-metrics" class="metrics"></dl>
+        <div class="diagnostic-heading">RENDERER</div>
+        <dl id="render-metrics" class="metrics"></dl>
+        <p class="quiet">时间为浏览器端实测；渲染提交耗时不等同于 GPU 执行耗时。Geometry / Texture 是 Three.js 资源计数，不代表显存字节数。</p>
+        <button id="export-diagnostics" type="button">导出诊断 JSON</button>
+      </details>
+      <p id="notice" class="status" role="status" aria-live="polite"></p>
+      <p class="quiet">原件 SHA-256 来自云端发布索引。本页面校验路径、大小、GLB 格式及整文件 SHA-256。</p>
+    </aside>
+  </main>
+  <footer class="site-footer"><span>SPRINT3D / READ-ONLY</span><span id="bucket-name"></span><span>无需 Modal GPU · 不创建本地 GLB 文件</span></footer>
+  <script type="module" src="/src/main.ts"></script>
+</body>
+</html>
