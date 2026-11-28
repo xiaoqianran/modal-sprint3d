@@ -37,3 +37,6 @@ __MACOSX/
 /weights/moge2/
 /weights/rmbg2/
 /weights/naf/
+
+.venv/
+.wheel-cache/
