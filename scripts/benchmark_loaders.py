@@ -246,7 +246,8 @@ def run(args):
               "student_gpu": args.gpu_students,
               "prefetch_base": args.prefetch_base, "share_naf": args.share_naf,
               "device_atlas": args.device_atlas, "stream_overlap": args.stream_overlap,
-              "gpu_texture_pack": args.gpu_texture_pack, "stream_direct": args.stream_direct}
+              "gpu_texture_pack": args.gpu_texture_pack, "stream_direct": args.stream_direct,
+              "autotune_policy": "full" if args.audit else "one"}
     env["SPRINT3D_APP_NAME"] = args.app_name
     env.update(PYTHONUTF8="1", PYTHONIOENCODING="utf-8")
     for key in ENV_KEYS:
