@@ -286,7 +286,7 @@ def run(args):
                 reference[key] = row
     out = ROOT / args.output / f"{args.mode}-{args.cpu}h-{args.memory}m-{'audit' if args.audit else 'perf'}-{uuid.uuid4().hex[:8]}"
     out.mkdir(parents=True)
-    from modal_app import RuntimeConfig, bind_runtime, atomic_json, download_result, selected_kernel_seed, runtime_source_sha256, read_benchmark_receipt
+    from modal_app import RuntimeConfig, bind_runtime, atomic_json, save_local_result, selected_kernel_seed, runtime_source_sha256, read_benchmark_receipt
     import modal
 
     runtime = RuntimeConfig(**config, **policy)
@@ -466,7 +466,7 @@ def run(args):
                     for members in groups.values()):
                 raise RuntimeError("unexpected explicit commit grouping")
             with ThreadPoolExecutor(max_workers=min(args.download_workers, len(results))) as executor:
-                for downloaded in executor.map(lambda result: download_result(result, str(out), started), results):
+                for downloaded in executor.map(lambda result: save_local_result(result, str(out), started, download=args.verify_download), results):
                     report["results"].append(downloaded)
                     atomic_json(path, report)
             r = results[0]
@@ -573,6 +573,7 @@ def main():
     parser.add_argument("--remote-timeout", type=int, default=2100,
                         help="client-side deadline for each benchmark or idempotency call, seconds")
     parser.add_argument("--output", default="outputs/loader-study")
+    parser.add_argument("--verify-download", action="store_true", help="explicit local GLB download and SHA-256 verification")
     parser.add_argument("--download-workers", type=int, default=4,
                         help="parallel SDK downloads, between 1 and 8")
     group = parser.add_mutually_exclusive_group()

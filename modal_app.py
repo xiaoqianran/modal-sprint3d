@@ -11,12 +11,15 @@ import sys
 import time
 import uuid
 from pathlib import Path
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import contextmanager
 from dataclasses import dataclass, fields
 from tempfile import TemporaryDirectory
 
 import modal
+import delivery as delivery_service
+import hf_bucket
+from hf_bucket import DEFAULT_BUCKET
 
 LOCAL = Path(__file__).resolve().parent
 REMOTE = "/opt/sprint3d"
@@ -110,6 +113,7 @@ CACHE_NAMES = ("sprint3d-triton", "sprint3d-cuda", "flexgemm-autotune.json")
 
 APP_NAME = os.environ.get("SPRINT3D_APP_NAME", "modal-sprint3d")
 app = modal.App(APP_NAME)
+HF_BUCKET = os.environ.get("SPRINT3D_HF_BUCKET", DEFAULT_BUCKET)
 # A separate, ephemeral app avoids hydrating the expensive GPU image for downloads.
 prepare_app = modal.App("modal-sprint3d-prepare")
 model_store = modal.Volume.from_name("model-store", create_if_missing=True, version=2)
@@ -139,7 +143,7 @@ download_image = (
     modal.Image.debian_slim(python_version="3.12")
     .uv_pip_install("huggingface_hub[hf_xet]==0.36.2")
     .add_local_file(ROOT / "weights/sources.json", f"{REMOTE}/weights/sources.json")
-    .add_local_python_source("modal_wheels")
+    .add_local_python_source("modal_wheels", "delivery", "hf_bucket")
     .add_local_file(ROOT / "scripts/download_weights.py", f"{REMOTE}/scripts/download_weights.py")
     .add_local_file(ROOT / "scripts/verify_weights.py", f"{REMOTE}/scripts/verify_weights.py")
 )
@@ -333,7 +337,7 @@ image = (image
     # Only these cheap runtime mounts change during ordinary inference-code edits.
     .add_local_dir(ROOT / "src/sprint3d", f"{REMOTE}/src/sprint3d", ignore=["**/__pycache__", "**/*.pyc"])
     .add_local_file(ROOT / "weights/sources.json", f"{REMOTE}/weights/sources.json")
-    .add_local_python_source("modal_wheels", "modal_mesh")
+    .add_local_python_source("modal_wheels", "modal_mesh", "delivery", "hf_bucket")
 )
 
 
@@ -345,7 +349,11 @@ def validate_job_id(job_id: str) -> str:
 
 def runtime_source_sha256() -> str:
     """Fingerprint the actual uploaded adapter, independent of checkout newlines."""
-    return hashlib.sha256(Path(__file__).read_bytes().replace(b"\r\n", b"\n")).hexdigest()
+    digest = hashlib.sha256()
+    for source in (Path(__file__), Path(delivery_service.__file__), Path(hf_bucket.__file__)):
+        digest.update(source.name.encode("utf-8") + b"\0")
+        digest.update(source.read_bytes().replace(b"\r\n", b"\n"))
+    return digest.hexdigest()
 
 
 def sha256_file(path: Path) -> str:
@@ -434,6 +442,10 @@ def publish_job(stage: Path, dest: Path, report: dict) -> None:
     """Promote a closed, verified directory on the same Volume filesystem."""
     if dest.exists():
         raise RuntimeError(f"refusing to replace existing job {dest.name}")
+    if report.get("delivery_intent") is not None:
+        # Part of the same unpublished job directory and Volume commit.
+        intent = delivery_service.validate_intent(report["delivery_intent"], dest.name)
+        atomic_json(stage / delivery_service.INTENT, intent)
     atomic_json(stage / "result.json", report)
     # Not a distributed lock/transaction: callers must serialize equal job IDs.
     os.rename(stage, dest)
@@ -1841,6 +1853,7 @@ def acceptance_delivery_probe(run_id: str, action: str) -> dict:
 @app.cls(
     image=image, gpu=GPU, cpu=CPU, memory=16384, timeout=1800, startup_timeout=1800,
     min_containers=0, max_containers=1, scaledown_window=60, block_network=True,
+    secrets=[modal.Secret.from_dict({"SPRINT3D_APP_NAME": APP_NAME, "SPRINT3D_HF_BUCKET": HF_BUCKET})],
     enable_memory_snapshot=True, experimental_options={"enable_gpu_snapshot": True},
     volumes={"/data": model_store.with_mount_options(sub_path=SUBPATH, read_only=True),
              "/artifacts": artifacts},
@@ -1952,7 +1965,8 @@ class Sprint3DModel:
                 "load_profile_mode": self.load_profile["mode"]}
 
     def _generate(self, image_bytes: bytes, job_id: str, seed: int, *,
-                  reload_volume=True, defer_commit=False, smoke_sample=None) -> dict:
+                  reload_volume=True, defer_commit=False, smoke_sample=None,
+                  delivery="volume") -> dict:
         from PIL import Image
         from sprint3d.pipeline import camera_record
         from io import BytesIO
@@ -1960,6 +1974,7 @@ class Sprint3DModel:
         request_started = time.perf_counter()
         self.request_index += 1
         validate_job_id(job_id)
+        delivery_service.validate_policy(delivery, APP_NAME, HF_BUCKET)
         if not image_bytes or len(image_bytes) > MAX_IMAGE_BYTES:
             raise ValueError("image must contain 1 byte to 20 MiB")
         if not 0 <= seed < 2**32:
@@ -1978,6 +1993,7 @@ class Sprint3DModel:
         dest = Path("/artifacts/jobs") / job_id
         existing = existing_job(dest, request)
         if existing is not None:
+            delivery_service.assert_frozen_policy(dest, existing, delivery, APP_NAME, HF_BUCKET)
             if smoke_sample is not None:
                 existing["smoke"] = validate_smoke_glb(dest / "output.glb", smoke_sample)
             existing["cache_hit"] = True
@@ -1987,6 +2003,7 @@ class Sprint3DModel:
         staging = dest.parent.parent / ".staging" / job_id
         if (staging / "result.json").exists():
             recovered = existing_job(staging, request)
+            delivery_service.assert_frozen_policy(staging, recovered, delivery, APP_NAME, HF_BUCKET)
             if smoke_sample is not None:
                 recovered["smoke"] = validate_smoke_glb(staging / "output.glb", smoke_sample)
             recovered["commit_scope"] = "batch" if defer_commit else "job"
@@ -2071,6 +2088,8 @@ class Sprint3DModel:
                 report["parity_stages"] = stage_trace
             if smoke is not None:
                 report["smoke"] = smoke
+            if delivery == "huggingface":
+                report["delivery_intent"] = delivery_service.make_intent(report, APP_NAME, HF_BUCKET)
             camera = camera_record(result, job_id, "input.png")
             atomic_json(stage / "camera.json", camera)
             report["delivery_timings"]["remote_before_publish_s"] = time.perf_counter() - request_started
@@ -2084,8 +2103,9 @@ class Sprint3DModel:
             return report
 
     @modal.method()
-    def generate(self, image_bytes: bytes, job_id: str, seed: int = 0) -> dict:
-        return self._generate(image_bytes, job_id, seed)
+    def generate(self, image_bytes: bytes, job_id: str, seed: int = 0,
+                 delivery: str = "huggingface") -> dict:
+        return delivery_service.compact_result(self._generate(image_bytes, job_id, seed, delivery=delivery))
 
     def _samples(self):
         from PIL import Image
@@ -2102,10 +2122,11 @@ class Sprint3DModel:
             raise RuntimeError("no bundled Pixal3D sample within input limits")
         return samples
 
-    def _smoke_sample(self, sample, job_id, seed, *, reload_volume=True, defer_commit=False):
+    def _smoke_sample(self, sample, job_id, seed, *, reload_volume=True, defer_commit=False,
+                      delivery="volume"):
         print(f"smoke image: {sample.name}", flush=True)
         result = self._generate(sample.read_bytes(), job_id, seed, reload_volume=reload_volume,
-                                defer_commit=defer_commit, smoke_sample=sample.name)
+                                defer_commit=defer_commit, smoke_sample=sample.name, delivery=delivery)
         if self.runtime.memory_profile and "memory" in result:
             result["memory"]["after_glb_validation"] = memory_sample()
         if not defer_commit:
@@ -2119,8 +2140,9 @@ class Sprint3DModel:
               f"faces={smoke['faces']} e2e={result['timings']['e2e_s']:.3f}s", flush=True)
 
     @modal.method()
-    def smoke(self, job_id: str, seed: int = 0) -> dict:
-        return self._smoke_sample(self._samples()[0], job_id, seed)
+    def smoke(self, job_id: str, seed: int = 0, delivery: str = "volume") -> dict:
+        return delivery_service.compact_result(
+            self._smoke_sample(self._samples()[0], job_id, seed, delivery=delivery))
 
     @modal.method()
     def benchmark(self, batch_id: str, same: int = 6, varied: int = 10, seed: int = 0, return_receipt: bool = False):
@@ -2161,6 +2183,37 @@ class Sprint3DModel:
                               "sample": result["smoke"]["sample"], "timings": result["timings"],
                               "delivery": result["delivery_timings"]}), flush=True)
         return publish_benchmark_receipt(batch_id, results) if return_receipt else results
+
+
+# The HF SDK is isolated from the pinned GPU/weight-download environment.
+delivery_image = (
+    modal.Image.debian_slim(python_version="3.12")
+    .uv_pip_install("huggingface-hub>=2.4,<3", index_url="https://pypi.org/simple")
+    .env({"SPRINT3D_APP_NAME": APP_NAME, "SPRINT3D_HF_BUCKET": HF_BUCKET})
+    .add_local_file(ROOT / "weights/sources.json", f"{REMOTE}/weights/sources.json")
+    .add_local_python_source("modal_wheels", "modal_mesh", "delivery", "hf_bucket")
+)
+
+
+@app.function(
+    image=delivery_image, cpu=1, memory=2048, timeout=900, max_containers=1,
+    min_containers=0, scaledown_window=2, retries=0,
+    volumes={"/artifacts": artifacts},
+    secrets=[modal.Secret.from_name("huggingface-secret", required_keys=["HF_TOKEN"])],
+    **({"schedule": modal.Cron("*/15 * * * *")} if APP_NAME == delivery_service.PRODUCTION_APP else {}),
+)
+def deliver_pending(job_ids: list[str] | None = None, force: bool = False) -> list:
+    """Deployed CPU function: notifications accelerate, scheduled scan recovers."""
+    artifacts.reload()
+    try:
+        rows = delivery_service.deliver_batch(Path("/artifacts"), APP_NAME, job_ids, force=force)
+    except Exception:
+        # Preserve successful siblings even if writing a different job's receipt fails.
+        artifacts.commit()
+        raise
+    if rows:
+        artifacts.commit()
+    return rows
 
 
 def benchmark_receipt_path(batch_id: str) -> str:
@@ -2271,30 +2324,119 @@ def download_result(result: dict, output: str, submitted: float) -> dict:
     return result
 
 
+def save_local_result(result: dict, output: str, submitted: float, *, download=False) -> dict:
+    if download:
+        return download_result(result, output, submitted)
+    jid = validate_job_id(result["job_id"])
+    if result["path"] != f"jobs/{jid}/output.glb":
+        raise ValueError("unexpected artifact path in result")
+    result = dict(result)
+    result["local_timings"] = {"download_s": 0.0, "download_skipped": True,
+                               "submit_to_persisted_receipt_s": time.perf_counter() - submitted}
+    dest = Path(output) / jid
+    dest.mkdir(parents=True, exist_ok=True)
+    atomic_json(dest / "result.json", result)
+    print(json.dumps({"job_id": jid, "path": result["path"], "sha256": result["sha256"],
+                      "delivery": result.get("delivery", {"status": "not_requested"})}, ensure_ascii=False), flush=True)
+    return result
+
+
+def notify_delivery(ids):
+    if not ids:
+        return
+    try:
+        modal.Function.from_name(APP_NAME, "deliver_pending").spawn(list(ids))
+    except Exception as error:
+        # The persisted intent remains the source of truth. Never retry GPU here.
+        print(f"DELIVERY_NOTIFY_DEFERRED {type(error).__name__}", flush=True)
+
+
+def read_volume_json(relative, *, optional=False, max_bytes=256 * 1024 * 1024):
+    from modal.exception import NotFoundError
+    data = bytearray()
+    try:
+        for chunk in artifacts.read_file(relative):
+            if len(data) + len(chunk) > max_bytes:
+                raise RuntimeError("Volume JSON exceeds size limit")
+            data.extend(chunk)
+    except (FileNotFoundError, NotFoundError):
+        if optional:
+            return None
+        raise
+    return json.loads(data)
+
+
+def load_job_status(jid):
+    jid = validate_job_id(jid)
+    prefix = f"jobs/{jid}"
+    result = read_volume_json(f"{prefix}/result.json")
+    if result["job_id"] != jid or result["path"] != f"{prefix}/output.glb":
+        raise ValueError("invalid job receipt")
+    intent = result.get("delivery_intent")
+    if intent is not None:
+        delivery_service.validate_intent(intent, jid)
+        if read_volume_json(f"{prefix}/{delivery_service.INTENT}", max_bytes=65536) != intent:
+            raise RuntimeError("delivery intent mismatch")
+    receipt = read_volume_json(f"{prefix}/{delivery_service.RECEIPT}", optional=True, max_bytes=65536) if intent else None
+    retry = read_volume_json(f"{prefix}/{delivery_service.RETRY}", optional=True, max_bytes=65536) if intent else None
+    result = delivery_service.compact_result(result)
+    result["delivery"] = delivery_service.status(intent, receipt, retry)
+    return result
+
+
+def delivery_status(job_id: str, output: str = "outputs", download: bool = False, retry: bool = False):
+    """Refresh the small local index, explicitly download or request delivery retry."""
+    result = load_job_status(job_id)
+    if retry:
+        intent = read_volume_json(f"jobs/{validate_job_id(job_id)}/{delivery_service.INTENT}", max_bytes=65536)
+        delivery_service.validate_intent(intent, job_id)
+        if intent["app_name"] != APP_NAME:
+            raise ValueError("retry must use the original App")
+        modal.Function.from_name(APP_NAME, "deliver_pending").spawn([job_id], True)
+    save_local_result(result, output, time.perf_counter(), download=download)
+
+
 @app.local_entrypoint()
 def main(image_path: str = "", output: str = "outputs", seed: int = 0, count: int = 1,
-         same: int = 0, varied: int = 0, download_workers: int = 4, deployed: bool = False, mode: str = ""):
+         same: int = 0, varied: int = 0, download_workers: int = 4, deployed: bool = False, mode: str = "",
+         delivery: str = "", download: bool = False, job_id: str = "", retry_delivery: bool = False):
+    if job_id:
+        if image_path or same or varied or count != 1:
+            raise ValueError("job status cannot be combined with generation")
+        delivery_status(job_id, output, download, retry_delivery)
+        return
+    if retry_delivery:
+        raise ValueError("--retry-delivery requires --job-id")
     if not 1 <= download_workers <= 8:
         raise ValueError("download_workers must be between 1 and 8")
     if not 1 <= count <= 100:
         raise ValueError("count must be between 1 and 100")
-    model_class = modal.Cls.from_name(APP_NAME, "Sprint3DModel") if deployed else Sprint3DModel
+    delivery = delivery or ("volume" if same else "huggingface")
+    delivery_service.validate_policy(delivery, APP_NAME, HF_BUCKET)
+    if same and delivery != "volume":
+        raise ValueError("benchmark jobs are Volume-only")
+    # A transient modal run cannot guarantee recovery after the client exits.
+    use_deployed = deployed or delivery == "huggingface"
+    model_class = modal.Cls.from_name(APP_NAME, "Sprint3DModel") if use_deployed else Sprint3DModel
     model = bind_runtime(model_class, RuntimeConfig(mode=mode)) if mode else model_class()
     submitted = time.perf_counter()
     if same:
         if image_path or count != 1:
             raise ValueError("benchmark requires bundled samples and count=1")
-        results = model.benchmark.remote(uuid.uuid4().hex, same, varied, seed)
+        batch_id = uuid.uuid4().hex
+        receipt = model.benchmark.remote(batch_id, same, varied, seed, True)
+        results = read_benchmark_receipt(receipt, batch_id)
         returned = time.perf_counter()
         with ThreadPoolExecutor(max_workers=min(download_workers, len(results))) as executor:
-            results = list(executor.map(lambda result: download_result(result, output, submitted), results))
+            results = list(executor.map(lambda result: save_local_result(result, output, submitted, download=download), results))
         summary = {
             "same_requested": same, "varied_requested": varied,
             "same_completed": sum(r["benchmark_group"] in ("cold", "same") for r in results),
             "varied_completed": sum(r["benchmark_group"] == "varied" for r in results),
             "instance_ids": sorted({r["instance_id"] for r in results}),
             "submit_to_all_returned_s": returned - submitted,
-            "download_all_s": time.perf_counter() - returned,
+            "local_delivery_s": time.perf_counter() - returned,
+            "download_requested": download,
             "results": [{"job_id": r["job_id"], "group": r["benchmark_group"],
                          "sample": r["smoke"]["sample"], "e2e_s": r["timings"]["e2e_s"],
                          "pipeline_wall_s": r["pipeline_wall_s"],
@@ -2307,8 +2449,29 @@ def main(image_path: str = "", output: str = "outputs", seed: int = 0, count: in
     ids = [uuid.uuid4().hex for _ in range(count)]
     if image_path:
         data = Path(image_path).read_bytes()
-        calls = [model.generate.spawn(data, job_id, seed) for job_id in ids]
+        calls = [model.generate.spawn(data, job_id, seed, delivery) for job_id in ids]
     else:
-        calls = [model.smoke.spawn(job_id, seed) for job_id in ids]
+        calls = [model.smoke.spawn(job_id, seed, delivery) for job_id in ids]
+    pending = []
+    notified_first = False
+    errors = []
     with ThreadPoolExecutor(max_workers=min(download_workers, len(calls))) as executor:
-        list(executor.map(lambda call: download_result(call.get(), output, submitted), calls))
+        futures = [executor.submit(call.get) for call in calls]
+        try:
+            for future in as_completed(futures):
+                try:
+                    result = future.result()
+                    if result.get("delivery", {}).get("status") == "pending":
+                        pending.append(result["job_id"])
+                        if not notified_first or len(pending) >= 4:
+                            notify_delivery(pending)
+                            pending.clear()
+                            notified_first = True
+                    save_local_result(result, output, submitted, download=download)
+                except Exception as error:
+                    errors.append(error)
+                    print(f"JOB_OR_LOCAL_INDEX_FAILED {type(error).__name__}", flush=True)
+        finally:
+            notify_delivery(pending)
+    if errors:
+        raise RuntimeError(f"{len(errors)} jobs or local index writes failed") from errors[0]

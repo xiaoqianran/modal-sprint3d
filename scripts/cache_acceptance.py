@@ -111,6 +111,8 @@ def run_phase(name: str, flags: list[str], out: Path, app_name: str,
         "--startup-wait", str(args.startup_wait), "--remote-timeout", str(args.remote_timeout),
         *flags,
     ]
+    if getattr(args, "verify_download", False):
+        command.append("--verify-download")
     if deploy:
         command.append("--deploy")
     with STATE_LOCK:
@@ -258,6 +260,7 @@ def main() -> int:
     parser.add_argument("--allow-rollout", action="store_true",
                         help="allow deployment of an isolated trial App only")
     parser.add_argument("--app-name", help="existing modal-sprint3d-trial-* App name (required for remote runs)")
+    parser.add_argument("--verify-download", action="store_true", help="explicit local GLB verification")
     parser.add_argument("--serial-performance", action="store_true", help="disable parallel A/B for isolated timing")
     parser.add_argument("--reuse-deployed", action="store_true", help="reuse an idle trial App without redeploying")
     parser.add_argument("--output", default="outputs/cache-acceptance")

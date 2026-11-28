@@ -27,7 +27,7 @@ from scripts.benchmark_loaders import APP, ENV_KEYS
 REQUIRED_STATS = ("camera", "prepared_size", "ss_tokens", "hr_tokens", "resolution",
                   "source_vertices", "source_faces", "output_vertices", "output_faces",
                   "export_settings")
-FILES = ("modal_app.py", "modal_mesh.py", "modal_wheels.py", "scripts/benchmark_loaders.py",
+FILES = ("modal_app.py", "modal_mesh.py", "modal_wheels.py", "delivery.py", "hf_bucket.py", "scripts/benchmark_loaders.py",
          "scripts/acceptance.py", "tests/test_modal_app.py", "weights/sources.json")
 
 
@@ -435,7 +435,7 @@ def gpu_acceptance(out, state, args, report_path):
         phase_dir.mkdir()
         command = [sys.executable, "scripts/benchmark_loaders.py", "--app-name", args.app_name,
                    "--startup-wait", str(args.startup_wait), "--remote-timeout", str(args.remote_timeout),
-                   "--output", str(phase_dir), *flags]
+                   "--output", str(phase_dir), "--verify-download", *flags]
         if reference is not None:
             command.extend(["--reference", str(reference)])
         state["gpu_phases"][name] = {"status": "running", "command": command}

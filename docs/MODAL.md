@@ -1218,3 +1218,9 @@ must be a different instance restoring that same capture. Default is
 four rounds: initial capture establishment followed by two independent
 restores. Two rounds cannot prove restoration; three rounds prove one
 restore, while four provide one additional repeated restore.
+
+
+## Volume-first HF delivery (pending acceptance)
+
+See [DELIVERY.md](DELIVERY.md) for the new default, explicit download option,
+HF configuration, and deferred test handoff.
