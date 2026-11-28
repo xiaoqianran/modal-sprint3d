@@ -189,5 +189,83 @@ class ModalAdapterTests(unittest.TestCase):
         self.assertEqual(m.REMOTE, "/opt/sprint3d")
 
 
+
+class LoaderExperimentTests(unittest.TestCase):
+    def test_loader_materialization_routes(self):
+        import sys
+        from contextlib import nullcontext
+        from types import ModuleType, SimpleNamespace
+        from unittest.mock import Mock
+
+        class Tensor:
+            def __init__(self, dtype, shape=(2, 3), stride=(3, 1)):
+                self.dtype, self.shape, self._stride = dtype, shape, stride
+                self.copy_ = Mock()
+            def stride(self):
+                return self._stride
+
+        expected = {"a": Tensor("bf16"), "b": Tensor("fp32", stride=(1, 2))}
+        raw = {"a": Tensor("bf16"), "b": Tensor("bf16")}
+        torch = ModuleType("torch")
+        torch.no_grad = nullcontext
+        torch.empty_strided = Mock(side_effect=lambda shape, stride, dtype, device: Tensor(dtype, shape, stride))
+        safetensors = ModuleType("safetensors")
+        safetensors.torch = ModuleType("safetensors.torch")
+        safetensors.torch.load_file = Mock(side_effect=lambda *a, **kw: dict(raw))
+        handle = SimpleNamespace(keys=lambda: raw.keys(), get_tensor=raw.__getitem__)
+        safetensors.safe_open = Mock(side_effect=lambda *a, **kw: nullcontext(handle))
+        with patch.dict(sys.modules, {"torch": torch, "safetensors": safetensors,
+                                     "safetensors.torch": safetensors.torch}):
+            for mode, device in (("fast", "cpu"), ("gpu", "cuda:0"), ("gpu_stream", "cuda:0")):
+                with self.subTest(mode=mode):
+                    safetensors.torch.load_file.reset_mock()
+                    safetensors.safe_open.reset_mock()
+                    state, converted = m.materialize_checkpoint("weights.safetensors", expected, mode)
+                    self.assertEqual(converted, 1)
+                    self.assertIs(state["a"], raw["a"])
+                    self.assertEqual(state["b"].dtype, "fp32")
+                    self.assertEqual(state["b"].stride(), (1, 2))
+                    state["b"].copy_.assert_called_once_with(raw["b"])
+                    torch.empty_strided.assert_called_with((2, 3), (1, 2), dtype="fp32", device=device)
+                    if mode == "gpu_stream":
+                        safetensors.torch.load_file.assert_not_called()
+                        safetensors.safe_open.assert_called_once_with("weights.safetensors", framework="pt", device=0)
+                    else:
+                        safetensors.torch.load_file.assert_called_once_with("weights.safetensors", device=device)
+            for mode in ("fast", "gpu", "gpu_stream"):
+                with self.assertRaisesRegex(ValueError, "checkpoint keys"):
+                    m.materialize_checkpoint("weights.safetensors", {"other": expected["a"]}, mode)
+            raw["a"] = Tensor("bf16", shape=(3, 2))
+            for mode in ("fast", "gpu", "gpu_stream"):
+                with self.assertRaisesRegex(ValueError, "checkpoint shape"):
+                    m.materialize_checkpoint("weights.safetensors", expected, mode)
+
+    def test_snapshot_and_parity(self):
+        from scripts.benchmark_loaders import snapshot_status, parity_check, summarize
+        self.assertEqual(snapshot_status({"instance_id": "a", "capture_id": "x"},
+                                         {"instance_id": "b", "capture_id": "x"}), "restored")
+        self.assertEqual(snapshot_status({"instance_id": "a", "capture_id": "x"},
+                                         {"instance_id": "b", "capture_id": "y"}), "new_capture")
+        self.assertEqual(snapshot_status({"instance_id": "a", "capture_id": "x"},
+                                         {"instance_id": "a", "capture_id": "x"}), "same_instance")
+        row = {"stats": {"source_faces": 100, "cuda_peak_allocated_mib": 123},
+               "timings": {"e2e_s": 7}, "parity_sha256": {"fine": "abc"},
+               "load_profile": {"events": [{"memory": {"rss_peak_bytes": 20}}]},
+               "memory": {"capture": {"after_load": {"rss_peak_bytes": 15}}}}
+        parity_check(row, row, True)
+        with self.assertRaisesRegex(RuntimeError, "decoder input"):
+            parity_check(row, dict(row, parity_sha256={"fine": "def"}), True)
+        with self.assertRaisesRegex(RuntimeError, "source parity"):
+            parity_check(row, dict(row, stats={"source_faces": 101}), False)
+        self.assertEqual(summarize([row])["observed_memory_max_bytes"]["rss_peak_bytes"], 20)
+
+    def test_production_defaults_and_cache_seed(self):
+        self.assertEqual(m.LOAD_MODE, "gpu")
+        self.assertEqual((m.RESOURCE_CPU, m.RESOURCE_MEMORY), (4, 16384))
+        self.assertFalse(m.LOAD_AUDIT)
+        self.assertFalse(m.PROFILE_MEMORY)
+        self.assertEqual(m.selected_kernel_seed(), m.KERNEL_CACHE_SEED)
+
+
 if __name__ == "__main__":
     unittest.main()

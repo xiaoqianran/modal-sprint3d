@@ -33,7 +33,19 @@ from modal_wheels import (
 CPU = 4
 MAX_IMAGE_BYTES = 20 * 1024 * 1024
 # Exact checkpoint assignment + shared frozen DINOv3 passed two real GLB smoke tests.
-LOAD_MODE = "fast"
+# Prefer whole-checkpoint GPU materialization; fast remains the explicit CPU fallback.
+LOAD_MODE = os.environ.get("SPRINT3D_LOAD_MODE", "gpu")
+LOAD_AUDIT = os.environ.get("SPRINT3D_LOAD_AUDIT", "0") == "1"
+PROFILE_MEMORY = os.environ.get("SPRINT3D_PROFILE_MEMORY", "0") == "1"
+RESOURCE_CPU = int(os.environ.get("SPRINT3D_RESOURCE_CPU", str(CPU)))
+RESOURCE_MEMORY = int(os.environ.get("SPRINT3D_RESOURCE_MEMORY", "16384"))
+GPU_LOAD_MODES = ("gpu", "gpu_stream")
+if LOAD_MODE not in ("fast", "baseline", "shared", *GPU_LOAD_MODES):
+    raise ValueError(f"unknown load mode: {LOAD_MODE}")
+if (RESOURCE_CPU, RESOURCE_MEMORY) not in ((4, 16384), (2, 8192)):
+    raise ValueError("only 4H16G and experimental 2H8G are supported")
+if (RESOURCE_CPU, RESOURCE_MEMORY) == (2, 8192) and LOAD_MODE not in GPU_LOAD_MODES:
+    raise ValueError("validate a GPU loader before testing 2H8G")
 # Only promote an immutable seed after exact-runtime cross-container validation.
 KERNEL_CACHE_SEED = {'key': '4d47fc6c92c29fb60b8e96cc252b136ff488c5e245605ae0da0f46ceb2e64ea9', 'sha256': '269f71d9052dbdf4f04e8d7c957f95e0923e0ed562869d5585c23c77dd9a9ba1'}
 CACHE_NAMES = ("sprint3d-triton", "sprint3d-cuda", "flexgemm-autotune.json")
@@ -260,6 +272,9 @@ image = (image
         "SPRINT3D_KERNEL_CACHE_SEED": json.dumps(selected_kernel_seed(), sort_keys=True),
     })
     # Only these cheap runtime mounts change during ordinary inference-code edits.
+    .env({"SPRINT3D_LOAD_MODE": LOAD_MODE, "SPRINT3D_LOAD_AUDIT": str(int(LOAD_AUDIT)),
+          "SPRINT3D_PROFILE_MEMORY": str(int(PROFILE_MEMORY)),
+          "SPRINT3D_RESOURCE_CPU": str(RESOURCE_CPU), "SPRINT3D_RESOURCE_MEMORY": str(RESOURCE_MEMORY)})
     .add_local_dir(ROOT / "src/sprint3d", f"{REMOTE}/src/sprint3d", ignore=["**/__pycache__", "**/*.pyc"])
     .add_local_file(ROOT / "weights/sources.json", f"{REMOTE}/weights/sources.json")
     .add_local_python_source("modal_wheels")
@@ -404,6 +419,60 @@ def restore_kernel_seed() -> dict:
     return status
 
 
+def memory_sample():
+    """Linux process and cgroup observations; missing metrics are omitted, never zeroed."""
+    result = {}
+    try:
+        import resource
+        result["rss_peak_bytes"] = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss * 1024
+    except (ImportError, OSError):
+        pass
+    try:
+        for line in Path("/proc/self/status").read_text().splitlines():
+            key, _, value = line.partition(":")
+            if key in ("VmRSS", "VmHWM", "RssAnon", "RssFile", "RssShmem"):
+                result[key + "_bytes"] = int(value.split()[0]) * 1024
+    except (OSError, ValueError, IndexError):
+        pass
+    try:
+        for line in Path("/proc/self/smaps_rollup").read_text().splitlines():
+            key, _, value = line.partition(":")
+            if key in ("Pss", "Private_Dirty", "Private_Clean"):
+                result[key + "_bytes"] = int(value.split()[0]) * 1024
+    except (OSError, ValueError, IndexError):
+        pass
+    # gVisor may not expose cgroups. The runner also exports Modal's native metrics.
+    root = Path("/sys/fs/cgroup")
+    candidates = [root, root / "memory"]
+    try:
+        for line in Path("/proc/self/cgroup").read_text().splitlines():
+            _, controller, relative = line.split(":", 2)
+            if not controller or "memory" in controller.split(","):
+                candidates.insert(0, (root / "memory" if controller else root) / relative.lstrip("/"))
+    except (OSError, ValueError):
+        pass
+    for path in candidates:
+        for key, names in (("cgroup_current_bytes", ("memory.current", "memory.usage_in_bytes")),
+                           ("cgroup_peak_bytes", ("memory.peak", "memory.max_usage_in_bytes")),
+                           ("cgroup_limit_bytes", ("memory.max", "memory.limit_in_bytes"))):
+            if key in result:
+                continue
+            for name in names:
+                try:
+                    value = (path / name).read_text().strip()
+                    result[key] = int(value) if value.isdigit() else value
+                    break
+                except OSError:
+                    pass
+        if "cgroup_events" not in result:
+            try:
+                result["cgroup_events"] = {k: int(v) for k, v in
+                    (line.split() for line in (path / "memory.events").read_text().splitlines())}
+            except (OSError, ValueError):
+                pass
+    return result
+
+
 def load_profiled_model(config, weights, mode="baseline"):
     """Measure upstream loading; experimental accelerations are scoped to startup."""
     from contextlib import ExitStack
@@ -413,7 +482,7 @@ def load_profiled_model(config, weights, mode="baseline"):
     import torch
     from sprint3d.pipeline import Sprint3D
 
-    if mode not in ("baseline", "shared", "fast"):
+    if mode not in ("baseline", "shared", "fast", *GPU_LOAD_MODES):
         raise ValueError(f"unknown load mode {mode}")
     started = time.perf_counter()
     weights.apply_environment()
@@ -440,6 +509,8 @@ def load_profiled_model(config, weights, mode="baseline"):
 
     def record(stage, label, tick, **details):
         event = {"stage": stage, "label": label, "seconds": time.perf_counter() - tick, **details}
+        if PROFILE_MEMORY:
+            event["memory"] = memory_sample()
         events.append(event)
         print("LOAD_STAGE " + json.dumps(event), flush=True)
 
@@ -456,16 +527,18 @@ def load_profiled_model(config, weights, mode="baseline"):
 
     def base(path, **kwargs):
         tick = time.perf_counter()
-        if mode == "fast":
+        if mode == "fast" or mode in GPU_LOAD_MODES:
             try:
-                model = load_exact_meta_model(models, path, kwargs)
+                model = load_exact_meta_model(models, path, kwargs, mode=mode, audit=LOAD_AUDIT)
             except (ValueError, RuntimeError, TypeError, NotImplementedError, OSError) as error:
-                if isinstance(error, torch.cuda.OutOfMemoryError):
+                if mode in GPU_LOAD_MODES or isinstance(error, torch.cuda.OutOfMemoryError):
                     raise
                 record("meta_rejected", Path(path).name, tick, reason=str(error)[:240])
             else:
                 torch.cuda.synchronize()
-                record("base", Path(path).name, tick, route="meta_assign")
+                route = "meta_assign" if mode == "fast" else mode
+                record("base", Path(path).name, tick, route=route,
+                       audited_tensors=len(model.state_dict()) if LOAD_AUDIT and mode in GPU_LOAD_MODES else 0)
                 return model
         model = original_base(path, **kwargs)
         record("base", Path(path).name, tick, route="upstream")
@@ -498,6 +571,18 @@ def load_profiled_model(config, weights, mode="baseline"):
             stack.enter_context(patch.object(module, name, timed(label, getattr(module, name))))
         model = Sprint3D.load(config, weights)
     torch.cuda.synchronize()
+    if mode in GPU_LOAD_MODES:
+        # The pinned Pixal3D manifest contains exactly these seven models.
+        # Reject partial/fallback execution even if upstream caught a loader error.
+        expected_names = {
+            "ss_dec_conv3d_16l8_fp16", "ss_flow_img_dit_1_3B_64_bf16",
+            "shape_dec_next_dc_f16c32_fp16", "slat_flow_img2shape_dit_1_3B_512_bf16",
+            "slat_flow_img2shape_dit_1_3B_1024_bf16", "tex_dec_next_dc_f16c32_fp16",
+            "slat_flow_imgshape2tex_dit_1_3B_1024_bf16",
+        }
+        routes = [e["label"] for e in events if e["stage"] == "base" and e.get("route") == mode]
+        if len(routes) != len(expected_names) or set(routes) != expected_names:
+            raise RuntimeError(f"incomplete GPU loader route: {routes}")
     extractors = conditioning.extractors_of(model.pipe)
     ids = {id(extractor.model) for _, extractor in extractors}
     if mode != "baseline" and len(ids) != 1:
@@ -516,10 +601,88 @@ def load_profiled_model(config, weights, mode="baseline"):
     return model, profile
 
 
-def load_exact_meta_model(models, path, kwargs):
+def materialize_checkpoint(weight_file, expected, mode):
+    """Keep upstream target dtype/stride, with CPU, whole-GPU or streamed-GPU reads."""
+    import torch
+    from safetensors import safe_open
+    from safetensors.torch import load_file
+
+    if mode == "fast":
+        # Preserve the deployed CPU baseline exactly, including validation order.
+        state = load_file(str(weight_file), device="cpu")
+        if set(state) != set(expected):
+            raise ValueError("checkpoint keys do not match the full model")
+        if any(state[k].shape != v.shape for k, v in expected.items()):
+            raise ValueError("checkpoint shape differs from upstream initialization")
+        converted = 0
+        with torch.no_grad():
+            for k, v in expected.items():
+                source = state[k]
+                if source.dtype == v.dtype and source.stride() == v.stride():
+                    continue
+                target = torch.empty_strided(v.shape, v.stride(), dtype=v.dtype, device="cpu")
+                target.copy_(source)
+                state[k] = target
+                converted += 1
+        return state, converted
+    if mode not in GPU_LOAD_MODES:
+        raise ValueError(f"unknown materialization mode: {mode}")
+    device = "cuda:0"
+    state = {}
+    converted = 0
+
+    def consume(keys, get_tensor):
+        nonlocal converted
+        if set(keys) != set(expected):
+            raise ValueError("checkpoint keys do not match the full model")
+        with torch.no_grad():
+            for k, v in expected.items():
+                source = get_tensor(k)
+                if source.shape != v.shape:
+                    raise ValueError(f"checkpoint shape differs: {k}")
+                if source.dtype == v.dtype and source.stride() == v.stride():
+                    state[k] = source
+                else:
+                    target = torch.empty_strided(v.shape, v.stride(), dtype=v.dtype, device=device)
+                    target.copy_(source)
+                    state[k] = target
+                    converted += 1
+
+    if mode == "gpu_stream":
+        # One checkpoint tensor at a time; no full temporary GPU state dict.
+        with safe_open(str(weight_file), framework="pt", device=0) as handle:
+            consume(handle.keys(), handle.get_tensor)
+    else:
+        # Pop as we bind: converted source tensors are no longer retained.
+        raw = load_file(str(weight_file), device=device)
+        consume(tuple(raw), raw.pop)
+    return state, converted
+
+
+def audit_checkpoint(weight_file, model, expected):
+    """Separate correctness run: compare every materialized tensor to CPU copy semantics."""
+    import torch
+    from safetensors import safe_open
+
+    actual = model.state_dict()
+    with torch.no_grad(), safe_open(str(weight_file), framework="pt", device="cpu") as handle:
+        for key, target in expected.items():
+            source = handle.get_tensor(key)
+            reference = torch.empty_strided(target.shape, target.stride(), dtype=target.dtype, device="cpu")
+            reference.copy_(source)
+            value = actual[key]
+            if value.device.type != "cuda" or value.dtype != reference.dtype or value.stride() != reference.stride():
+                raise RuntimeError(f"GPU tensor layout mismatch: {key}")
+            # Byte comparison also detects signed-zero, NaN payload and conversion differences.
+            lhs = value.detach().contiguous().reshape(-1).view(torch.uint8).cpu()
+            rhs = reference.contiguous().reshape(-1).view(torch.uint8)
+            if not torch.equal(lhs, rhs):
+                raise RuntimeError(f"CPU/GPU weight parity mismatch: {key}")
+
+
+def load_exact_meta_model(models, path, kwargs, mode="fast", audit=False):
     """Skip overwritten initialization, preserving the original CPU copy semantics."""
     import torch
-    from safetensors.torch import load_file
 
     config_file = Path(str(path) + ".json")
     weight_file = Path(str(path) + ".safetensors")
@@ -546,26 +709,13 @@ def load_exact_meta_model(models, path, kwargs):
     if (len(list(model.named_parameters(remove_duplicate=False))) != len(list(model.named_parameters()))
             or len(list(model.named_buffers(remove_duplicate=False))) != len(list(model.named_buffers()))):
         raise ValueError("tied parameters or buffers require upstream initialization")
-    state = load_file(str(weight_file), device="cpu")
-    if set(state) != set(expected):
-        raise ValueError("checkpoint keys do not match the full model")
-    if any(state[k].shape != v.shape for k, v in expected.items()):
-        raise ValueError("checkpoint shape differs from upstream initialization")
-    converted = 0
-    with torch.no_grad():
-        for k, v in expected.items():
-            source = state[k]
-            if source.dtype == v.dtype and source.stride() == v.stride():
-                continue
-            # load_state_dict(assign=False) copies into the initialized target
-            # dtype and layout. Match it rather than assigning checkpoint dtype.
-            target = torch.empty_strided(v.shape, v.stride(), dtype=v.dtype, device="cpu")
-            target.copy_(source)
-            state[k] = target
-            converted += 1
+    state, converted = materialize_checkpoint(weight_file, expected, mode)
     model.load_state_dict(state, strict=True, assign=True)
-    print("META_ASSIGN " + json.dumps({"model": Path(path).name,
-          "tensors": len(state), "converted": converted}), flush=True)
+    if audit and mode in GPU_LOAD_MODES:
+        audit_checkpoint(weight_file, model, expected)
+    print("META_ASSIGN " + json.dumps({"model": Path(path).name, "mode": mode,
+          "tensors": len(state), "converted": converted,
+          "audited": bool(audit and mode in GPU_LOAD_MODES)}), flush=True)
     if any(t.is_meta for t in (*model.parameters(), *model.buffers())):
         raise ValueError("unmaterialized parameter or buffer")
     # Audit ordinary attributes too. Do not silently accept another
@@ -589,7 +739,7 @@ def load_exact_meta_model(models, path, kwargs):
 
 # 3. The model stays resident. The whole request runs inside one GPU container.
 @app.cls(
-    image=image, gpu=GPU, cpu=CPU, memory=16384, timeout=1800, startup_timeout=1800,
+    image=image, gpu=GPU, cpu=RESOURCE_CPU, memory=RESOURCE_MEMORY, timeout=1800, startup_timeout=1800,
     min_containers=0, max_containers=1, scaledown_window=60, block_network=True,
     enable_memory_snapshot=True, experimental_options={"enable_gpu_snapshot": True},
     volumes={"/data": model_store.with_mount_options(sub_path=SUBPATH, read_only=True),
@@ -599,6 +749,7 @@ class Sprint3DModel:
     @modal.enter(snap=True)
     def load(self):
         entered = time.perf_counter()
+        self.memory_stages = {"before_load": memory_sample()} if PROFILE_MEMORY else {}
         self.kernel_cache = restore_kernel_seed()
         self.capture_id = uuid.uuid4().hex
         print("SNAP_CAPTURE_LOAD", self.capture_id, flush=True)
@@ -608,16 +759,18 @@ class Sprint3DModel:
         from sprint3d.config import Config
         from sprint3d.weights import WeightPaths
 
-        configure_process(threads=CPU, autotune_cache="/tmp/flexgemm-autotune.json")
+        configure_process(threads=RESOURCE_CPU, autotune_cache="/tmp/flexgemm-autotune.json")
         started = time.perf_counter()
         import torch
         if torch.cuda.get_device_capability() != (12, 0):
             raise RuntimeError(f"expected SM120, got {torch.cuda.get_device_capability()}")
         self.model, self.load_profile = load_profiled_model(
-            Config(threads=CPU, attention_fallback="fa2"), WeightPaths.from_env(offline=True),
+            Config(threads=RESOURCE_CPU, attention_fallback="fa2"), WeightPaths.from_env(offline=True),
             LOAD_MODE,
         )
         self.load_s = time.perf_counter() - started
+        if PROFILE_MEMORY:
+            self.memory_stages["after_load"] = memory_sample()
         if self.model.info.get("fast_attention_backend") != "flash_attn":
             raise RuntimeError("RTX PRO 6000 requires the upstream FA2 backend")
         print(f"model loaded in {self.load_s:.3f}s, capture={self.capture_id}", flush=True)
@@ -632,6 +785,8 @@ class Sprint3DModel:
             self.snapshot_warmup_s = result["timings"]["e2e_s"]
         torch.cuda.synchronize()
         torch.cuda.empty_cache()
+        if PROFILE_MEMORY:
+            self.memory_stages["after_warmup"] = memory_sample()
         self.enter_s = time.perf_counter() - entered
         print("SNAP_CAPTURE_READY", self.capture_id, "load_s", self.load_s,
               "warmup_s", self.snapshot_warmup_s, "capture_init_s", self.enter_s, flush=True)
@@ -641,6 +796,7 @@ class Sprint3DModel:
         # These values must be unique to the live container, not the snapshot.
         self.instance_id = uuid.uuid4().hex
         self.request_index = 0
+        self.post_enter_memory = memory_sample() if PROFILE_MEMORY else {}
         print("SNAP_POST_ENTER", self.capture_id, self.instance_id, flush=True)
 
     def _generate(self, image_bytes: bytes, job_id: str, seed: int) -> dict:
@@ -690,7 +846,9 @@ class Sprint3DModel:
                     input_prepare_mode = "png_normalized"
             output = root / "output.glb"
             started = time.perf_counter()
-            result = self.model.run(root / "input.png", output, object_id=input_sha, seed=seed, work_dir=root)
+            dump_dir = root / "parity" if LOAD_AUDIT else None
+            result = self.model.run(root / "input.png", output, object_id=input_sha, seed=seed, work_dir=root,
+                                    dump_dir=dump_dir)
             pipeline_done = time.perf_counter()
             verify_glb(output)
             hash_started = time.perf_counter()
@@ -712,6 +870,8 @@ class Sprint3DModel:
                 "enter_s": self.enter_s, "kernel_cache": self.kernel_cache,
                 "snapshot_capture_id": self.capture_id, "snapshot_warmup_s": self.snapshot_warmup_s,
                 "load_profile": self.load_profile,
+                "experiment": {"mode": LOAD_MODE, "audit": LOAD_AUDIT, "memory_profile": PROFILE_MEMORY,
+                               "cpu": RESOURCE_CPU, "memory_mib": RESOURCE_MEMORY},
                 "delivery_timings": {
                     "input_validation_sha256_s": validated - request_started,
                     "volume_reload_s": reloaded - validated,
@@ -720,6 +880,14 @@ class Sprint3DModel:
                     "glb_sha256_s": hash_done - hash_started,
                 },
             }
+            if PROFILE_MEMORY:
+                report["memory"] = {"capture": self.memory_stages, "post_enter": self.post_enter_memory,
+                                    "after_pipeline": memory_sample()}
+            if dump_dir is not None:
+                parity = json.loads((dump_dir / "timing.json").read_text())["sha256"]
+                if not parity:
+                    raise RuntimeError("missing upstream decoder input parity hashes")
+                report["parity_sha256"] = parity
             copy_started = time.perf_counter()
             dest.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(root / "input.png", dest / "input.png")
@@ -773,6 +941,8 @@ class Sprint3DModel:
         result["smoke"] = {"passed": True, "sample": sample.name, "faces": len(mesh.faces),
                            "texture_size": list(material.baseColorTexture.size),
                            "validation_s": time.perf_counter() - started}
+        if PROFILE_MEMORY:
+            result["memory"]["after_glb_validation"] = memory_sample()
         print(f"SMOKE_GLB_OK sample={sample.name} index={result['request_index']} "
               f"faces={len(mesh.faces)} e2e={result['timings']['e2e_s']:.3f}s", flush=True)
         return result

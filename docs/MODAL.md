@@ -514,3 +514,95 @@ $env:PYTHONIOENCODING='utf-8'
 
 Cold starts, GPU memory, and warm performance must be measured on Modal;
 the original H200 paper timings are not a guarantee of cloud performance.
+
+## Loader experiment: direct GPU checkpoint materialization
+
+Default production selects `gpu` (whole checkpoint on CUDA), 4H16G, one
+reusable container, 60-second idle window, GPU Snapshot. This is an
+engineering choice to reduce CPU materialization and transfer overhead;
+the full comparative experiment has not established that it is the fastest.
+The previous `fast` CPU loader remains an explicit rollback option.
+The tests roll the **same** `modal-sprint3d` App, never create an extra App.
+Run in an agreed maintenance/test window with no competing requests. All variants
+reuse the immutable Volume v2 release, published native wheels, and validated kernel
+seed. The only image change is a lightweight runtime environment layer.
+A deployment or a resource change can invalidate snapshots; do not claim cross-version
+reuse. Verify a new instance restores the same capture *within* a variant.
+
+| Mode | Base model materialization | Resources |
+| --- | --- | --- |
+| fast | Current Meta + full CPU checkpoint + original CPU dtype/layout | 4H16G |
+| gpu | Meta + whole checkpoint on CUDA; convert on CUDA | 4H16G |
+| gpu_stream | Meta + one checkpoint tensor at a time on CUDA | 4H16G |
+| winning GPU mode | Repeat after passing 4H16G | 2H8G |
+
+Direct CUDA load does not assert GPUDirect Storage: host file pages and staging
+buffers may still exist. DINOv3 sharing and all student/MoGe/NAF loaders are
+unchanged to isolate the variable. GPU candidates reject any incomplete seven-model
+route; CPU baseline retains existing fallback. No changes to upstream inference,
+weights, sampler, GLB decimation, texture resolution or GPU model.
+
+### Execution handoff (PC2, PowerShell)
+
+All commands use the existing production App. Run the baseline audit first:
+
+```powershell
+.venv\Scripts\python.exe scripts/benchmark_loaders.py --mode fast --deploy --audit
+```
+
+Copy its printed `REPORT` path (with status `passed`) into `$auditBaseline`.
+Then audit each GPU candidate, one at a time:
+
+```powershell
+.venv\Scripts\python.exe scripts/benchmark_loaders.py --mode gpu --deploy --audit --reference $auditBaseline
+.venv\Scripts\python.exe scripts/benchmark_loaders.py --mode gpu_stream --deploy --audit --reference $auditBaseline
+```
+
+Audit compares **every** base checkpoint tensor's bytes against the CPU copy
+semantics and compares upstream decoder-input SHA-256, source mesh statistics,
+camera and export settings on identical inputs/seeds. Audit incurs extra
+reads/copies and parity export, so audit timings are not performance results.
+If parity fails, stop that candidate, investigate, and restore default if needed.
+If snapshot status is inconclusive, investigate the same variant rather than
+claiming it passed.
+
+For performance, run the fast baseline without audit; capture its passed
+`REPORT` path as `$perfBaseline`. Only run GPU modes that passed audit:
+
+```powershell
+.venv\Scripts\python.exe scripts/benchmark_loaders.py --mode fast --deploy
+.venv\Scripts\python.exe scripts/benchmark_loaders.py --mode gpu --deploy --reference $perfBaseline
+.venv\Scripts\python.exe scripts/benchmark_loaders.py --mode gpu_stream --deploy --reference $perfBaseline
+```
+
+Each command defaults to two batches of three real images, with at least 75
+seconds idle between batches, new job IDs, complete GLB validation and local
+streaming SHA-256. Use `--rounds 3` to replicate restoration. Reports include
+deployment/capture/load/warmup/remote wall/inference/download timing, stage
+RSS/PSS/anonymous memory and cgroup counters if exposed, GPU peak and native
+Modal minute-mean resource metrics. Missing counters are omitted, not zero.
+Minute means and RSS high-water marks are not interchangeable with container
+peaks or typical per-request memory. Audit and performance use identical profiling.
+A positive minute-metric bucket is a sampled active-minute statistic, not an
+unweighted per-container billing measurement. Native metrics may lag.
+
+If the winner is `gpu_stream`, for example, use its passed 4H16G report as
+`$winner4H` and test 2H8G only afterwards:
+
+```powershell
+.venv\Scripts\python.exe scripts/benchmark_loaders.py --mode gpu_stream --deploy --cpu 2 --memory 8192 --reference $winner4H
+```
+
+Keep a candidate only if all outputs, bitwise audit, and independent snapshot
+restoration pass, and normal CPU memory or latency improves materially.
+Check native metrics and repeated runs before reducing the reservation further.
+If a candidate or deployment fails, do not keep it live; roll back explicitly:
+
+```powershell
+.venv\Scripts\python.exe scripts/benchmark_loaders.py --restore-default
+```
+
+No automatic promotion or rollback is hidden in the runner. The rollback
+command explicitly deploys the previously validated fast CPU route; a later
+ordinary deployment selects the source default again. Do not claim measured
+speedup or bitwise parity until the corresponding GPU evidence is collected.
