@@ -18,13 +18,18 @@ from tempfile import TemporaryDirectory
 
 ROOT = Path(__file__).resolve().parent
 REPO = "xiaoqianran/modal-sprint3d"
-GPU = "RTX-PRO-6000"
-GPU_ARCH = "12.0"
+GPU_PROFILE = os.environ.get("SPRINT3D_GPU_PROFILE", "l40s")
+if GPU_PROFILE not in ("pro6000", "l40s"):
+    raise ValueError("invalid GPU profile")
+GPU_CONFIG = json.loads(os.environ["SPRINT3D_GPU_CONFIG"]) if "SPRINT3D_GPU_CONFIG" in os.environ else json.loads((ROOT / "env" / f"gpu-{GPU_PROFILE}.json").read_text(encoding="utf-8"))
+GPU = GPU_CONFIG["gpu"]
+GPU_ARCH = GPU_CONFIG["gpu_arch"]
+GPU_CAPABILITY = tuple(map(int, GPU_ARCH.split(".")))
 CLOUD_PYTHON = "3.11"
-CUDA_IMAGE = "nvidia/cuda:12.8.1-cudnn-devel-ubuntu22.04"
-TORCH = "2.7.1+cu128"
-TORCHVISION = "0.22.1+cu128"
-TRITON = "3.3.1"
+CUDA_IMAGE = GPU_CONFIG["cuda_image"]
+TORCH = GPU_CONFIG["torch"]
+TORCHVISION = GPU_CONFIG["torchvision"]
+TRITON = GPU_CONFIG["triton"]
 TORCH_UPGRADE = ("torch==" + TORCH, "torchvision==" + TORCHVISION, "triton==" + TRITON)
 TORCH_INDEX = "https://download.pytorch.org/whl/cu128"
 BINARY_ONLY = "--no-deps --only-binary=:all:"
@@ -73,7 +78,7 @@ def native_key() -> str:
 
 
 def release_tag(key: str) -> str:
-    return f"wheels-py311-torch271-cu128-sm120-{key[:16]}"
+    return f"wheels-py311-torch271-cu128-sm{GPU_ARCH.replace('.', '')}-{key[:16]}"
 
 
 def published_urls() -> tuple[str, ...]:

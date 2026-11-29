@@ -200,9 +200,9 @@ class ModalAdapterTests(unittest.TestCase):
                 self.assertFalse(m.weights_ready(root))
                 self.assertEqual(json.loads((root / ".ready.json").read_text())["release"], m.RELEASE)
 
-    def test_blackwell_configuration(self):
-        self.assertEqual(m.GPU, "RTX-PRO-6000")
-        self.assertEqual(m.GPU_ARCH, "12.0")
+    def test_gpu_configuration(self):
+        self.assertIn((m.GPU, m.GPU_ARCH), (("RTX-PRO-6000", "12.0"), ("L40S", "8.9")))
+        self.assertEqual(m.GPU_CAPABILITY, tuple(map(int, m.GPU_ARCH.split("."))))
         self.assertEqual(m.CLOUD_PYTHON, "3.11")
         self.assertIn("torch2.7cxx11abiTRUE-cp311", m.FA2_WHEEL)
         self.assertIn("#sha256=", m.FA2_WHEEL)

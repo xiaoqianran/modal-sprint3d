@@ -30,11 +30,11 @@ SUBPATH = f"sprint3d/{RELEASE}"
 PIXAL_COMMIT = "28efad66fdcbd8174a8538d9baf71fe34fe4b6d2"
 NAF_COMMIT = next(s["code"]["commit"] for s in MANIFEST["sources"] if s["name"] == "naf")
 from modal_wheels import (
-    GPU, GPU_ARCH, CLOUD_PYTHON, CUDA_IMAGE, FA2_WHEEL, NATTEN_WHEEL,
+    GPU, GPU_ARCH, GPU_CAPABILITY, GPU_CONFIG, GPU_PROFILE, CLOUD_PYTHON, CUDA_IMAGE, FA2_WHEEL, NATTEN_WHEEL,
     NVDIFFRAST_WHEEL, COMMUNITY_WHEELS, COMMUNITY_DEFAULT, BINARY_ONLY,
     published_urls, wheel_hashes, url_hashes, kernel_cache_key, TORCH_UPGRADE, TORCH_INDEX, TORCH, TRITON,
 )
-CPU = 4
+CPU = GPU_CONFIG["cpu"]
 MAX_IMAGE_BYTES = 20 * 1024 * 1024
 GPU_LOAD_MODES = ("gpu", "gpu_stream")
 # Only the explicit emergency production rollback changes this default.
@@ -209,6 +209,8 @@ image = (
     .env({
         "CUDA_HOME": "/usr/local/cuda",
         "TORCH_CUDA_ARCH_LIST": GPU_ARCH,
+        "SPRINT3D_GPU_PROFILE": GPU_PROFILE,
+        "SPRINT3D_GPU_CONFIG": json.dumps(GPU_CONFIG, sort_keys=True),
         "MAX_JOBS": "4",
         "NVCC_THREADS": "2",
     })
@@ -226,7 +228,7 @@ image = (
     .run_commands(
         "python - <<'PY'\n"
         "import torch, flash_attn, natten\n"
-        "assert torch.cuda.get_device_capability() == (12, 0)\n"
+        f"assert torch.cuda.get_device_capability() == {GPU_CAPABILITY!r}\n"
         "assert torch.version.cuda == '12.8' and torch._C._GLIBCXX_USE_CXX11_ABI\n"
         "q = torch.randn(1, 64, 2, 64, device='cuda', dtype=torch.bfloat16)\n"
         "out = flash_attn.flash_attn_func(q, q, q)\n"
@@ -238,7 +240,7 @@ image = (
         "out = natten.na2d(x, x, x, kernel_size=3)\n"
         "assert out.shape == x.shape and torch.isfinite(out).all().item()\n"
         "torch.cuda.synchronize()\n"
-        "print('SM120_WHEEL_CHECK_OK', torch.cuda.get_device_name(), torch.__version__, flash_attn.__version__, natten.__version__, flush=True)\n"
+        "print('GPU_WHEEL_CHECK_OK', torch.cuda.get_device_name(), torch.__version__, flash_attn.__version__, natten.__version__, flush=True)\n"
         "PY",
         gpu=GPU,
     )
@@ -252,7 +254,7 @@ image = (
         "rast, _ = dr.rasterize(ctx, pos, tri, resolution=[64,64])\n"
         "assert rast.shape == (1,64,64,4) and (rast[...,3] > 0).any().item()\n"
         "torch.cuda.synchronize()\n"
-        "print('SM120_RASTER_WHEEL_CHECK_OK', flush=True)\n"
+        "print('GPU_RASTER_WHEEL_CHECK_OK', flush=True)\n"
         "PY",
         gpu=GPU,
     )
@@ -1874,14 +1876,14 @@ def acceptance_delivery_probe(run_id: str, action: str) -> dict:
 
 # 3. The model stays resident. The whole request runs inside one GPU container.
 @app.cls(
-    image=image, gpu=GPU, cpu=CPU, memory=16384, timeout=1800, startup_timeout=1800,
+    image=image, gpu=GPU, cpu=CPU, memory=GPU_CONFIG["memory_mib"], timeout=1800, startup_timeout=1800,
     # A failed post-commit spawn must retry the same request. existing_job
     # verifies and reuses the persisted GLB rather than running inference again.
     retries=modal.Retries(max_retries=2, initial_delay=2.0, backoff_coefficient=2.0, max_delay=10.0),
     min_containers=0, max_containers=TRIAL_MAX_CONTAINERS, scaledown_window=60, block_network=True,
     secrets=[modal.Secret.from_dict({"SPRINT3D_APP_NAME": APP_NAME, "SPRINT3D_HF_BUCKET": HF_BUCKET,
                                    "SPRINT3D_EXPECTED_KERNEL_KEY": kernel_cache_key() if modal.is_local() else ""})],
-    enable_memory_snapshot=True, experimental_options={"enable_gpu_snapshot": True},
+    enable_memory_snapshot=GPU_CONFIG["gpu_snapshot"], experimental_options={"enable_gpu_snapshot": GPU_CONFIG["gpu_snapshot"]},
     volumes={"/data": model_store.with_mount_options(sub_path=SUBPATH, read_only=True),
              "/artifacts": artifacts},
 )
@@ -1923,8 +1925,8 @@ class Sprint3DModel:
         configure_process(threads=self.runtime.cpu, autotune_cache="/tmp/flexgemm-autotune.json")
         started = time.perf_counter()
         import torch
-        if torch.cuda.get_device_capability() != (12, 0):
-            raise RuntimeError(f"expected SM120, got {torch.cuda.get_device_capability()}")
+        if torch.cuda.get_device_capability() != GPU_CAPABILITY:
+            raise RuntimeError(f"expected {GPU_CAPABILITY}, got {torch.cuda.get_device_capability()}")
         self.model, self.load_profile = load_profiled_model(
             Config(threads=self.runtime.cpu, attention_fallback="fa2",
                    levers=quality_levers(self.runtime.model_quality)), WeightPaths.from_env(offline=True),

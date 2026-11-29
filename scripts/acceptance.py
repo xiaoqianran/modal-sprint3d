@@ -303,7 +303,7 @@ def inspect_report(path, args, allow_snapshot_unverified=False):
         require(all(k in stats for k in REQUIRED_STATS), "incomplete source/quality receipt")
         require(stats["export_settings"] == {"decimation_target": 1000000, "texture_size": 4096},
                 "original export quality changed")
-        require(row["gpu"] == "RTX-PRO-6000" and row["attention"] == "flash_attn",
+        require(row["gpu"] in ("RTX-PRO-6000", "L40S") and row["attention"] == "flash_attn",
                 "unexpected GPU or attention implementation")
         require(0 < stats["cuda_peak_allocated_mib"] <= args.gpu_peak_gib * 1024, "GPU peak outside acceptance limit")
         if "allocator" in stats:
