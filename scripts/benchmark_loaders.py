@@ -72,6 +72,12 @@ def snapshot_verified(states):
     return bool(restorations) and all(state == "restored" for state in restorations)
 
 
+def validate_kernel_cache_status(status, seed_selected):
+    expected = "restored" if seed_selected else "disabled"
+    if status != expected:
+        raise RuntimeError(f"kernel cache status {status!r}; expected {expected!r}")
+
+
 def snapshot_status(first, second):
     for row in (first, second):
         if not all(isinstance(row.get(k), str) and row[k] for k in ("instance_id", "capture_id")):
@@ -235,19 +241,24 @@ def summarize(rows):
     return summary
 
 
+def runtime_policy(args):
+    return {"optimize_request": args.optimized_request,
+            "retain_allocator": not args.no_retain_allocator,
+            "converted_cache": args.converted_cache, "aux_gpu": args.gpu_aux,
+            "student_gpu": args.gpu_students,
+            "prefetch_base": args.prefetch_base, "share_naf": args.share_naf,
+            "device_atlas": args.device_atlas, "stream_overlap": args.stream_overlap,
+            "gpu_texture_pack": args.gpu_texture_pack, "stream_direct": args.stream_direct,
+            "autotune_policy": "full" if args.audit else "one",
+            "model_quality": "student"}
+
+
 def run(args):
     # Remove stale shell values; selection is explicit and scoped to this subprocess.
     env = {k: v for k, v in os.environ.items() if k not in ENV_KEYS}
     config = {"mode": args.mode, "audit": args.audit, "memory_profile": True,
               "cpu": args.cpu, "memory_mib": args.memory}
-    policy = {"optimize_request": args.optimized_request,
-              "retain_allocator": not args.no_retain_allocator,
-              "converted_cache": args.converted_cache, "aux_gpu": args.gpu_aux,
-              "student_gpu": args.gpu_students,
-              "prefetch_base": args.prefetch_base, "share_naf": args.share_naf,
-              "device_atlas": args.device_atlas, "stream_overlap": args.stream_overlap,
-              "gpu_texture_pack": args.gpu_texture_pack, "stream_direct": args.stream_direct,
-              "autotune_policy": "full" if args.audit else "one"}
+    policy = runtime_policy(args)
     env["SPRINT3D_APP_NAME"] = args.app_name
     env.update(PYTHONUTF8="1", PYTHONIOENCODING="utf-8")
     for key in ENV_KEYS:
@@ -292,7 +303,9 @@ def run(args):
 
     runtime = RuntimeConfig(**config, **policy)
     source_sha = runtime_source_sha256()
-    report = {"source_sha256": source_sha, "app_name": args.app_name, "config": config, "runtime_policy": policy, "status": "running", "deployment_s": None,
+    kernel_seed_selected = bool(selected_kernel_seed())
+    report = {"source_sha256": source_sha, "app_name": args.app_name, "config": config, "runtime_policy": policy,
+              "kernel_seed_selected": kernel_seed_selected, "status": "running", "deployment_s": None,
               "snapshot_required": args.rounds > 1, "rounds": [],
               "results": [], "raw_rounds": [], "snapshot": None, "metrics_file": None,
               "remote_calls": []}
@@ -319,8 +332,9 @@ def run(args):
         return result
 
     try:
+        if args.deploy and not args.snapshot_only:
+            assert kernel_seed_selected, "validated kernel seed was not selected"
         if args.deploy:
-            assert selected_kernel_seed(), "validated kernel seed was not selected"
             started = time.perf_counter()
             subprocess.run([sys.executable, "-m", "modal", "deploy", "modal_app.py::app"],
                            cwd=ROOT, env=env, check=True)
@@ -363,8 +377,7 @@ def run(args):
                     raise
                 if not result["smoke"]["passed"] or result["smoke"]["texture_size"] != [4096, 4096]:
                     raise RuntimeError("GLB quality validation failed")
-                if result["kernel_cache"]["status"] != "restored":
-                    raise RuntimeError("kernel seed was not restored")
+                validate_kernel_cache_status(result["kernel_cache"]["status"], kernel_seed_selected)
                 if result.get("delivery_version") != 2 or result.get("cache_hit"):
                     raise RuntimeError("expected fresh delivery v2 job")
                 if result.get("commit_scope") != "batch" or not result.get("batch_commit_id"):
@@ -558,6 +571,8 @@ def main():
     parser.add_argument("--app-name", default=APP, help="isolated experiment App; default is production")
     parser.add_argument("--mode", choices=MODES, default="fast")
     parser.add_argument("--deploy", action="store_true", help="deploy the shared App once; omit for additional configurations")
+    parser.add_argument("--snapshot-only", action="store_true",
+                        help="verify memory snapshot restoration without requiring a published kernel-cache seed")
     parser.add_argument("--restore-default", action="store_true", help="roll back to fast 4H16G without running GPU tests")
     parser.add_argument("--audit", action="store_true", help="weight/decoder bitwise audit; do not use audit timings for performance")
     parser.add_argument("--reference", help="path to passed matching reference report")
@@ -626,6 +641,8 @@ def main():
             parser.error("2H8G is only for the validated GPU candidate")
         if not 1 <= args.rounds <= 5 or not 1 <= args.same <= 10 or not 0 <= args.varied <= 10 or args.idle_seconds <= 60:
             parser.error("rounds=1..5, same=1..10, varied=0..10, idle-seconds>60")
+        if args.snapshot_only and args.rounds < 2:
+            parser.error("--snapshot-only requires at least two rounds")
     return run(args)
 
 

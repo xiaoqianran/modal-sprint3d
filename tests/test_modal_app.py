@@ -222,6 +222,13 @@ class ModalAdapterTests(unittest.TestCase):
         with patch.object(w, "BUILD_RECIPE", "changed"):
             self.assertNotEqual(key, w.native_key())
 
+    def test_native_wheel_file_hash_streams_and_matches_bytes(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "large.bin"
+            data = b"wheel-data" * 300000
+            path.write_bytes(data)
+            self.assertEqual(w.file_sha256(path), hashlib.sha256(data).hexdigest())
+
     def test_native_wheel_hashes(self):
         with tempfile.TemporaryDirectory() as d:
             root = Path(d)
@@ -771,6 +778,29 @@ class LoaderExperimentTests(unittest.TestCase):
             validate_parity_receipt(dict(row, parity_sha256={"fine_coords": "a" * 64}), True)
         with self.assertRaisesRegex(RuntimeError, "incomplete early-stage trace"):
             validate_parity_receipt(dict(row, parity_stages={}), True)
+
+    def test_benchmark_runtime_policy_matches_model_runtime(self):
+        from types import SimpleNamespace
+        from scripts.benchmark_loaders import runtime_policy
+        args = SimpleNamespace(
+            optimized_request=False, no_retain_allocator=False, converted_cache="off",
+            gpu_aux=False, gpu_students=False, prefetch_base=False, share_naf=False,
+            device_atlas=False, stream_overlap=False, gpu_texture_pack=False,
+            stream_direct=False, audit=False,
+        )
+        policy = runtime_policy(args)
+        config = {"mode": "gpu", "audit": False, "memory_profile": True,
+                  "cpu": 4, "memory_mib": 16384}
+        self.assertEqual(m.RuntimeConfig(**config, **policy).policy(), policy)
+
+    def test_snapshot_only_benchmark_can_skip_kernel_seed(self):
+        from scripts.benchmark_loaders import validate_kernel_cache_status
+        validate_kernel_cache_status("disabled", False)
+        validate_kernel_cache_status("restored", True)
+        with self.assertRaisesRegex(RuntimeError, "expected 'restored'"):
+            validate_kernel_cache_status("disabled", True)
+        with self.assertRaisesRegex(RuntimeError, "expected 'disabled'"):
+            validate_kernel_cache_status("fallback", False)
 
     def test_snapshot_initial_capture_then_restores(self):
         from scripts.benchmark_loaders import snapshot_verified
