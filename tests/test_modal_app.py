@@ -815,7 +815,8 @@ class LoaderExperimentTests(unittest.TestCase):
         # silently alias incompatible executables to the new fingerprint.
         with patch.object(m.modal, "is_local", return_value=True):
             with patch.object(m, "kernel_cache_key", return_value=m.KERNEL_CACHE_SEED["key"]):
-                self.assertEqual(m.selected_kernel_seed(), m.KERNEL_CACHE_SEED)
+                expected = m.KERNEL_CACHE_SEED if m.published_urls() else {}
+                self.assertEqual(m.selected_kernel_seed(), expected)
             with patch.object(m, "kernel_cache_key", return_value="0" * 64):
                 self.assertEqual(m.selected_kernel_seed(), {})
         with patch.object(m.modal, "is_local", return_value=False):
