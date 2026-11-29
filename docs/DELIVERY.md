@@ -1,8 +1,7 @@
 # Volume-first GLB delivery
 
-This change is implemented in the review branch. It has **not** been tested or
-deployed. It does not change the GPU loader defaults, cache format, model weights,
-mesh quality or existing artifact paths.
+Event-driven delivery does not change the GPU loader defaults, cache format,
+model weights, mesh quality or existing artifact paths.
 
 ## Runtime contract
 
@@ -13,23 +12,24 @@ mesh quality or existing artifact paths.
 - The GPU returns a small persisted receipt after the commit. It never calls
   Hugging Face or waits for HF delivery. The existing 60-second GPU scale-down
   window is unchanged; physical GPU capacity can remain warm independently.
-- One CPU function in the same deployed App reads the mounted artifacts Volume.
-  Production has a 15-minute recovery scan; a local client additionally sends
-  best-effort notifications after the first completed job and subsequent groups
-  of four. A direct SDK caller that does not notify is recovered by the scan.
-  The HF mode requires a deployed App, not an ephemeral Modal run.
+- After commit, the GPU submits an explicit job ID to `deliver_committed` and
+  returns the child call ID. The deployed App has no periodic schedule or
+  client-side notification. If dispatch raises, the parent is retried by Modal
+  and reuses the verified persisted GLB. HF mode requires a deployed App.
 - The CPU function uses one container, up to eight jobs per call and up to four
   concurrent content groups. It verifies source bytes and the public HF object
   with streaming SHA-256. It does not copy GLBs to a temporary local file.
   Repeated content addresses are serialized within a batch.
 - HF errors never request GPU inference. Delivery retries are independent from
-  generation. Integrity mismatch fails closed; other errors back off, with a
-  maximum of six automatic attempts. Explicit retry is available.
+  generation. Integrity mismatch fails closed; transient errors persist retry
+  evidence before raising to Modal's native retry policy (five retries).
+  Explicit retry by job ID is available after exhaustion or cancellation.
 - Existing result.json files without an intent are not migrated or uploaded.
   A retry with an existing job ID cannot change the original delivery policy.
   No Volume originals, historical outputs, or HF objects are automatically
-  deleted. A recovery scan reads small per-job records, not full diagnostics;
-  directory enumeration is O(number of jobs), acceptable for initial scale.
+  deleted. The deployed CPU function requires explicit IDs and never enumerates
+  historical directories. Before migrating an old deployment, audit any
+  unfinished intents once and explicitly retry their IDs if appropriate.
 - The CPU return/receipt contains only small metadata. Remote HF indices contain
   the GLB content hash, size, release, job ID and URL, not the original input or
   full diagnostic report.
@@ -56,7 +56,7 @@ Trial paths:
   sprint3d/trials/<trial-app>/assets/sha256/<sha256>.glb
   sprint3d/trials/<trial-app>/jobs/<job_id>.json
 
-Trial Apps never enable the production recovery schedule. Do not deploy two
+Neither trial nor production Apps enable a recovery schedule. Do not deploy two
 writers with the same production App identity concurrently. Trial and
 production workers select only their own immutable intents.
 
@@ -101,7 +101,7 @@ with offline fakes; no external network outage is injected.
 
 Check the report under outputs/delivery-acceptance/<run_id>/report.json:
 all jobs persisted, correct trial namespace, verified HF receipt and index,
-idempotent replay, recovery scan, no local GLBs. Inspect the Modal GPU/CPU
+idempotent replay, cloud-side dispatch, no local GLBs. Inspect the Modal GPU/CPU
 container timeline separately: a successful RPC proves the GPU call returned
 without waiting for HF, not that the GPU container was instantly destroyed.
 

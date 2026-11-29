@@ -9,10 +9,13 @@ import argparse
 import hashlib
 import json
 import re
+import sys
 import time
 import uuid
 from pathlib import Path
 from concurrent.futures import ThreadPoolExecutor, as_completed
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 # Each row changes one factor relative to full_1m, except the explicit
 # high-budget variant. Diagnostics are enabled for every experimental arm.
@@ -233,20 +236,30 @@ def main():
 
     write(args.output / "summary.json", summarize(results))
     if manifest["delivery"] == "huggingface":
-        deliver = modal.Function.from_name(manifest["app"], "deliver_pending")
+        # Committed GPU jobs now dispatch their own delivery. This collector
+        # reads only the explicitly requested durable receipts; never re-spawn.
+        from delivery import valid_receipt
         ids = [r["job_id"] for r in results.values() if r["status"] == "succeeded"]
-        delivery_path = args.output / "delivery-calls.json"
-        delivery_rows = read(delivery_path) if delivery_path.exists() else []
-        notified = {job for row in delivery_rows if row.get("call_id") for job in row["job_ids"]}
-        ids = [job for job in ids if job not in notified]
-        for start in range(0, len(ids), 4):
-            batch = ids[start:start+4]
-            try:
-                call = deliver.spawn(batch)
-                delivery_rows.append({"job_ids": batch, "call_id": call.object_id})
-            except Exception as error:
-                delivery_rows.append({"job_ids": batch, "error": repr(error)})
-            write(args.output / "delivery-calls.json", delivery_rows)
+        delivery_rows = {}
+        delivery_path = args.output / "delivery-receipts.json"
+        end = time.monotonic() + args.poll_seconds
+        while True:
+            for jid in ids:
+                if delivery_rows.get(jid, {}).get("status") == "delivered":
+                    continue
+                try:
+                    receipt = json.loads(b"".join(volume.read_file(f"jobs/{jid}/delivery.receipt.json")))
+                    if not valid_receipt(receipt, results[jid]["receipt"]["delivery_intent"]):
+                        raise ValueError("invalid delivery receipt")
+                    delivery_rows[jid] = receipt
+                except (FileNotFoundError, ValueError, UnicodeDecodeError) as error:
+                    delivery_rows[jid] = {"status": "pending", "error": repr(error)}
+            write(delivery_path, delivery_rows)
+            if all(r["status"] == "delivered" for r in delivery_rows.values()) or time.monotonic() >= end:
+                break
+            time.sleep(min(2, max(0, end - time.monotonic())))
+        if any(r["status"] != "delivered" for r in delivery_rows.values()):
+            raise RuntimeError("delivery not yet verified; resume collection or explicitly retry by job ID")
     failures = len(manifest["rows"]) - sum(r["status"] == "succeeded" for r in results.values())
     if failures:
         raise RuntimeError(f"{failures} geometry requests not verified; inspect summary.json")

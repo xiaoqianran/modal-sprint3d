@@ -143,8 +143,9 @@ class DeliveryTests(unittest.TestCase):
         self.assertEqual(retry["attempts"], 1)
         self.assertTrue((folder / "output.glb").is_file())
         self.assertFalse((folder / d.RECEIPT).exists())
-        self.assertEqual(d.discover(self.root, d.PRODUCTION_APP, now=101), [])
-        rows = d.deliver_batch(self.root, d.PRODUCTION_APP, provider_factory=self.factory, now=161)
+        self.assertEqual(d.status(intent, retry=retry, now=101)["status"], "retry_wait")
+        self.assertIsNone(retry["next_retry_at"])
+        rows = d.deliver_batch(self.root, d.PRODUCTION_APP, ["job1"], provider_factory=self.factory, now=101, strict=True)
         self.assertEqual(rows[0]["status"], "delivered")
         self.assertTrue(d.valid_receipt(d.read_json(folder / d.RECEIPT), intent))
 
@@ -224,11 +225,79 @@ class DeliveryTests(unittest.TestCase):
             m.save_local_result(result, str(self.root), 0, download=True)
             download.assert_called_once_with(result, str(self.root), 0)
 
-    def test_notification_failure_never_retries_generation(self):
+    def test_post_commit_dispatch_failure_is_visible_and_recoverable(self):
         import modal_app as m
 
-        with patch.object(m.modal.Function, "from_name", side_effect=TimeoutError):
-            m.notify_delivery(["job"])  # Must not propagate to GPU caller.
+        folder, intent = self.job("job")
+        report = d.read_json(folder / "result.json")
+        worker = Mock()
+        worker.spawn.side_effect = [TimeoutError("dispatch lost"), Mock(object_id="fc-child")]
+        with patch.object(m, "deliver_committed", worker):
+            with self.assertRaises(TimeoutError):
+                m.dispatch_committed_delivery(report)
+            # Same persisted job is checked and reused by _generate on retry.
+            recovered = m.existing_job(folder, report["request"])
+            response = m.dispatch_committed_delivery(recovered)
+        self.assertEqual(response["delivery"]["call_id"], "fc-child")
+        self.assertEqual(worker.spawn.call_count, 2)
+        self.assertEqual(d.read_json(folder / d.INTENT), intent)
+
+    def test_volume_only_never_spawns_cpu_delivery(self):
+        import modal_app as m
+        with patch.object(m, "deliver_committed") as worker:
+            result = m.dispatch_committed_delivery(result_for("job", glb_bytes()))
+            worker.spawn.assert_not_called()
+        self.assertEqual(result["delivery"]["status"], "not_requested")
+
+    def test_cpu_commits_partial_receipts_before_native_retry(self):
+        import modal_app as m
+        a, _ = self.job("a")
+        b, _ = self.job("b", data=glb_bytes(b"other"))
+        bucket = self.factory(DEFAULT_BUCKET)
+        publish = bucket.publish
+        def flaky(source, path, size, digest):
+            if isinstance(source, Path) and source.parent == b:
+                raise TimeoutError("temporary network failure")
+            return publish(source, path, size, digest)
+        bucket.publish = flaky
+        original = d.deliver_batch
+        def batch(*args, **kwargs):
+            return original(*args, **kwargs, provider_factory=lambda _: bucket)
+        with patch.object(m, "artifacts") as volume, patch.object(d, "deliver_batch", side_effect=batch):
+            with self.assertRaisesRegex(RuntimeError, "DELIVERY_RETRY_REQUIRED: b"):
+                m.deliver_committed_jobs(self.root, d.PRODUCTION_APP, ["a", "b"])
+            volume.commit.assert_called_once()
+            self.assertTrue((a / d.RECEIPT).is_file())
+            self.assertTrue((b / d.RETRY).is_file())
+            bucket.publish = publish
+            rows = m.deliver_committed_jobs(self.root, d.PRODUCTION_APP, ["a", "b"])
+            self.assertEqual([r["job_id"] for r in rows], ["b"])
+            self.assertEqual(len(self.uploads), 4)
+            self.assertEqual(m.deliver_committed_jobs(self.root, d.PRODUCTION_APP, ["a", "b"]), [])
+            self.assertEqual(volume.commit.call_count, 2)
+
+    def test_targeted_worker_rejects_scan_and_missing_intent(self):
+        import modal_app as m
+        with patch.object(m, "artifacts") as volume:
+            for invalid in (None, []):
+                with self.assertRaises(ValueError):
+                    m.deliver_committed_jobs(self.root, d.PRODUCTION_APP, invalid)
+            volume.reload.assert_not_called()
+            with self.assertRaises(FileNotFoundError):
+                m.deliver_committed_jobs(self.root, d.PRODUCTION_APP, ["missing"])
+
+    def test_native_retry_budget_and_permanent_failure(self):
+        folder, intent = self.job()
+        failed = Mock()
+        failed.publish.side_effect = TimeoutError("temporary failure")
+        for attempt in range(1, d.MAX_ATTEMPTS + 1):
+            rows = d.deliver_batch(self.root, d.PRODUCTION_APP, ["job1"], provider_factory=lambda _: failed, strict=True)
+            self.assertEqual(rows[0]["attempts"], attempt)
+            self.assertEqual(rows[0]["status"], "failed" if attempt == d.MAX_ATTEMPTS else "retry_wait")
+        self.assertEqual(d.deliver_batch(self.root, d.PRODUCTION_APP, ["job1"], provider_factory=self.factory, strict=True), [])
+        rows = d.deliver_batch(self.root, d.PRODUCTION_APP, ["job1"], force=True, provider_factory=self.factory, strict=True)
+        self.assertEqual(rows[0]["status"], "delivered")
+        self.assertTrue(d.valid_receipt(d.read_json(folder / d.RECEIPT), intent))
 
 
 if __name__ == "__main__":

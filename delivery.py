@@ -149,13 +149,13 @@ def status(intent, receipt=None, retry=None, *, now=None):
     if valid_receipt(receipt, intent):
         return {k: receipt[k] for k in ("status", "url", "index_url", "verification")}
     if isinstance(retry, dict) and retry.get("intent") == intent:
-        attempts, error, due = retry.get("attempts"), retry.get("error"), retry.get("next_retry_at")
+        attempts, error = retry.get("attempts"), retry.get("error")
         if type(attempts) is int and attempts > 0 and isinstance(error, str):
             if retry.get("permanent") is True:
                 return {"status": "failed", "attempts": attempts, "error": error}
-            if isinstance(due, (int, float)) and due > (time.time() if now is None else now):
-                return {"status": "retry_wait", "attempts": attempts,
-                        "next_retry_at": due, "error": error}
+            # Modal owns retry scheduling. The persisted record is evidence,
+            # not a second timer that could suppress the next native retry.
+            return {"status": "retry_wait", "attempts": attempts, "error": error}
     return {"status": "pending"}
 
 
@@ -175,20 +175,23 @@ def failure_record(intent, previous, error, now):
     prior = previous.get("attempts", 0) if isinstance(previous, dict) and previous.get("intent") == intent else 0
     attempts = (prior if type(prior) is int and 0 <= prior < MAX_ATTEMPTS else 0) + 1
     code = error.code if isinstance(error, HTTPError) else None
-    permanent = isinstance(error, IntegrityError) or attempts >= MAX_ATTEMPTS
+    permanent = (isinstance(error, IntegrityError) or code in (400, 401, 403, 413, 422)
+                 or attempts >= MAX_ATTEMPTS)
     # Do not persist exception strings, URLs with query credentials, or tokens.
     return {"intent": intent, "attempts": attempts, "error": type(error).__name__,
             "http_status": code, "permanent": permanent,
-            "next_retry_at": None if permanent else now + min(3600, 60 * 2 ** (attempts - 1))}
+            "next_retry_at": None}
 
 
-def discover(root, app_name, ids=None, *, force=False, now=None):
+def discover(root, app_name, ids=None, *, force=False, now=None, strict=False):
     jobs = root / "jobs"
     if ids is not None:
         candidates = [jobs / job_id(jid) for jid in dict.fromkeys(ids)]
         if len(candidates) > MAX_BATCH:
             raise ValueError("too many targeted jobs")
     else:
+        if strict:
+            raise ValueError("delivery requires explicit job IDs")
         if force:
             raise ValueError("force retry requires explicit job IDs")
         candidates = sorted(jobs.iterdir()) if jobs.is_dir() else []
@@ -196,19 +199,25 @@ def discover(root, app_name, ids=None, *, force=False, now=None):
     for folder in candidates:
         # No reading large result.json files or legacy jobs without an intent.
         if folder.is_symlink() or not (folder / INTENT).is_file() or not (folder / "result.json").is_file():
+            if strict:
+                raise FileNotFoundError(f"committed delivery intent missing: {folder.name}")
             continue
         intent = optional_json(folder / INTENT)
         try:
             validate_intent(intent, folder.name)
         except ValueError:
+            if strict:
+                raise
             print(f"INVALID_DELIVERY_INTENT job={folder.name}", flush=True)
             continue
         if intent["app_name"] != app_name:
+            if strict:
+                raise ValueError("delivery App mismatch")
             continue
         receipt = optional_json(folder / RECEIPT)
         retry = optional_json(folder / RETRY)
         state = status(intent, receipt, retry, now=now)["status"]
-        if state == "delivered" or (state != "pending" and not force):
+        if state == "delivered" or (state == "failed" and not force):
             continue
         found.append((folder, intent))
         if len(found) >= MAX_BATCH:
@@ -242,9 +251,9 @@ def deliver_job(root, folder, intent, *, provider_factory=HuggingFaceBucket, now
                 "error": retry["error"], "attempts": retry["attempts"]}
 
 
-def deliver_batch(root, app_name, ids=None, *, force=False, provider_factory=HuggingFaceBucket, now=None):
+def deliver_batch(root, app_name, ids=None, *, force=False, provider_factory=HuggingFaceBucket, now=None, strict=False):
     """One caller at a time per App; disjoint content groups can run in parallel."""
-    pending = discover(root, app_name, ids, force=force, now=now)
+    pending = discover(root, app_name, ids, force=force, now=now, strict=strict)
     groups = {}
     for folder, intent in pending:
         groups.setdefault((intent["bucket"], intent["sha256"]), []).append((folder, intent))

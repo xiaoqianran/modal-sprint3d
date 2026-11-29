@@ -50,7 +50,6 @@ def main():
             return
     import modal
     from modal.functions import FunctionCall
-    deliver = modal.Function.from_name(args.app, "deliver_pending")
     calls = {}
     if not args.collect_only:
         model = modal.Cls.from_name(args.app, "Sprint3DModel")()
@@ -68,28 +67,18 @@ def main():
     volume = modal.Volume.from_name("sprint3d-artifacts")
     results = []
     deliveries = []
-    pending = []
-    def flush_delivery():
-        if pending:
-            ids = list(pending)
-            pending.clear()
-            try:
-                call = deliver.spawn(ids)
-                deliveries.append((ids, call))
-                write(args.output / "delivery-calls.json", [
-                    {"job_ids": ids, "call_id": call.object_id} for ids, call in deliveries])
-            except Exception as exc:
-                print("DELIVERY_NOTIFY_FAILED", ids, type(exc).__name__, flush=True)
-
     with ThreadPoolExecutor(max_workers=4) as pool:
         futures = {pool.submit(call.get): jid for jid, call in calls.items()}
         for future in as_completed(futures):
             jid = futures[future]
             try:
                 result = future.result()
-                pending.append(jid)
-                if len(pending) >= 4:
-                    flush_delivery()
+                child_id = result.get("delivery", {}).get("call_id")
+                if not child_id:
+                    raise RuntimeError("GPU did not return a cloud delivery call ID")
+                deliveries.append(([jid], FunctionCall.from_id(child_id)))
+                write(args.output / "delivery-calls.json", [
+                    {"job_ids": ids, "call_id": call.object_id} for ids, call in deliveries])
                 try:
                     full = json.loads(b"".join(volume.read_file(f"jobs/{jid}/result.json")))
                     result["stats"] = full["stats"]
@@ -103,16 +92,20 @@ def main():
                 results.append({"job_id": jid, "error": str(exc)})
                 print("FAILED", jid, str(exc), flush=True)
             write(args.output / "results.json", results)
-    flush_delivery()
     receipts = []
     for ids, call in deliveries:
         try:
-            receipts.extend(call.get())
+            call.get()
+            for jid in ids:
+                receipt = json.loads(b"".join(volume.read_file(f"jobs/{jid}/delivery.receipt.json")))
+                if receipt.get("status") != "delivered" or receipt.get("intent", {}).get("job_id") != jid:
+                    raise RuntimeError("missing verified delivery receipt")
+                receipts.append({"job_id": jid, **receipt})
         except Exception as exc:
             receipts.append({"job_ids": ids, "error": str(exc)})
         write(args.output / "delivery-results.json", receipts)
     print("Completed", len(results), "failed", sum("error" in r for r in results), flush=True)
-    if any("error" in r for r in results):
+    if any("error" in r for r in results + receipts):
         raise SystemExit(1)
 
 if __name__ == "__main__":

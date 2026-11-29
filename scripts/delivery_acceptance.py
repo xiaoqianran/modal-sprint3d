@@ -110,7 +110,7 @@ def main():
             subprocess.run([sys.executable, "-m", "modal", "deploy", "modal_app.py::app"],
                            cwd=ROOT, env=dict(os.environ, PYTHONUTF8="1", PYTHONIOENCODING="utf-8"), check=True)
         model = modal.Cls.from_name(app_name, "Sprint3DModel")()
-        worker = modal.Function.from_name(app_name, "deliver_pending")
+        worker = modal.Function.from_name(app_name, "deliver_committed")
         identity = collect(submit("runtime_identity", model.runtime_identity))
         require(identity["source_sha256"] == m.runtime_source_sha256(), "deployed source differs")
         # Submit generation once per job. CPU delivery never calls the GPU.
@@ -119,23 +119,21 @@ def main():
                    for i, jid in enumerate(ids)]
         results = []
         intents = {}
-        first_cpu = None
+        children = []
         for i, handle in enumerate(handles):
             result = collect(handle)
             require(result["job_id"] == ids[i], "wrong generation job")
             intents[ids[i]] = verify_job(result)
             results.append(result)
             m.save_local_result(result, str(out), time.perf_counter())
-            if args.count == 4 and i == 0:
-                # First job's delivery may overlap later GPU requests.
-                first_cpu = submit("notify_first", worker, [ids[0]])
-        if first_cpu:
-            rows = collect(first_cpu)
-            require(any(row["job_id"] == ids[0] and row["status"] == "delivered" for row in rows),
-                    "first asynchronous delivery did not complete")
-        # No notification for remaining jobs: exercise the same recovery scan
-        # used by the scheduled production function.
-        report["recovery_scan"] = collect(submit("recovery_scan", worker))
+            call_id = result["delivery"].get("call_id")
+            require(call_id, "missing server-side delivery dispatch")
+            row = {"stage": "cloud_delivery_" + ids[i], "call_id": call_id, "status": "running"}
+            report["calls"].append(row)
+            children.append((modal.functions.FunctionCall.from_id(call_id), row))
+            save(target, report)
+        for child in children:
+            collect(child)
         save(target, report)
         for result in results:
             jid = result["job_id"]

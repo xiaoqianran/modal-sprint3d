@@ -1875,6 +1875,9 @@ def acceptance_delivery_probe(run_id: str, action: str) -> dict:
 # 3. The model stays resident. The whole request runs inside one GPU container.
 @app.cls(
     image=image, gpu=GPU, cpu=CPU, memory=16384, timeout=1800, startup_timeout=1800,
+    # A failed post-commit spawn must retry the same request. existing_job
+    # verifies and reuses the persisted GLB rather than running inference again.
+    retries=modal.Retries(max_retries=2, initial_delay=2.0, backoff_coefficient=2.0, max_delay=10.0),
     min_containers=0, max_containers=TRIAL_MAX_CONTAINERS, scaledown_window=60, block_network=True,
     secrets=[modal.Secret.from_dict({"SPRINT3D_APP_NAME": APP_NAME, "SPRINT3D_HF_BUCKET": HF_BUCKET,
                                    "SPRINT3D_EXPECTED_KERNEL_KEY": kernel_cache_key() if modal.is_local() else ""})],
@@ -2197,7 +2200,7 @@ class Sprint3DModel:
     def generate(self, image_bytes: bytes, job_id: str, seed: int = 0,
                  delivery: str = "huggingface", background_mode: str = "preserve",
                  geometry: dict | None = None) -> dict:
-        return delivery_service.compact_result(self._generate(
+        return dispatch_committed_delivery(self._generate(
             image_bytes, job_id, seed, delivery=delivery, background_mode=background_mode,
             geometry=geometry))
 
@@ -2235,7 +2238,7 @@ class Sprint3DModel:
 
     @modal.method()
     def smoke(self, job_id: str, seed: int = 0, delivery: str = "volume") -> dict:
-        return delivery_service.compact_result(
+        return dispatch_committed_delivery(
             self._smoke_sample(self._samples()[0], job_id, seed, delivery=delivery))
 
     @modal.method()
@@ -2291,22 +2294,35 @@ delivery_image = (
 
 @app.function(
     image=delivery_image, cpu=1, memory=2048, timeout=900, max_containers=1,
-    min_containers=0, scaledown_window=2, retries=0,
+    min_containers=0, scaledown_window=2,
+    retries=modal.Retries(max_retries=5, initial_delay=5.0, backoff_coefficient=2.0, max_delay=60.0),
     volumes={"/artifacts": artifacts},
     secrets=[modal.Secret.from_name("huggingface-secret", required_keys=["HF_TOKEN"])],
-    **({"schedule": modal.Cron("*/15 * * * *")} if APP_NAME == delivery_service.PRODUCTION_APP else {}),
 )
-def deliver_pending(job_ids: list[str] | None = None, force: bool = False) -> list:
-    """Deployed CPU function: notifications accelerate, scheduled scan recovers."""
+def deliver_committed(job_ids: list[str], force: bool = False) -> list:
+    """Only explicit committed jobs; Modal retries transient failures."""
+    return deliver_committed_jobs(Path("/artifacts"), APP_NAME, job_ids, force=force)
+
+
+def deliver_committed_jobs(root, app_name, job_ids, *, force=False):
+    if not isinstance(job_ids, list) or not job_ids or len(job_ids) > delivery_service.MAX_BATCH:
+        raise ValueError("delivery requires 1..8 explicit job IDs")
+    if force and len(job_ids) != 1:
+        raise ValueError("manual retry requires exactly one job ID")
     artifacts.reload()
     try:
-        rows = delivery_service.deliver_batch(Path("/artifacts"), APP_NAME, job_ids, force=force)
+        rows = delivery_service.deliver_batch(root, app_name, job_ids, force=force, strict=True)
     except Exception:
         # Preserve successful siblings even if writing a different job's receipt fails.
         artifacts.commit()
         raise
     if rows:
         artifacts.commit()
+    retry_ids = [row["job_id"] for row in rows if row["status"] == "retry_wait"]
+    if retry_ids:
+        # Raise only AFTER the durable retry/success receipts are committed.
+        # On native retry, delivered and permanently failed siblings are skipped.
+        raise RuntimeError("DELIVERY_RETRY_REQUIRED: " + ",".join(retry_ids))
     return rows
 
 
@@ -2435,14 +2451,15 @@ def save_local_result(result: dict, output: str, submitted: float, *, download=F
     return result
 
 
-def notify_delivery(ids):
-    if not ids:
-        return
-    try:
-        modal.Function.from_name(APP_NAME, "deliver_pending").spawn(list(ids))
-    except Exception as error:
-        # The persisted intent remains the source of truth. Never retry GPU here.
-        print(f"DELIVERY_NOTIFY_DEFERRED {type(error).__name__}", flush=True)
+def dispatch_committed_delivery(result):
+    """Called after _generate has committed (or verified an existing job)."""
+    compact = delivery_service.compact_result(result)
+    if result.get("delivery_intent"):
+        # Do not swallow dispatch failure: the parent Modal retry closes the
+        # commit-to-spawn gap. A duplicate notification is safe and CPU-only.
+        call = deliver_committed.spawn([result["job_id"]])
+        compact["delivery"]["call_id"] = call.object_id
+    return compact
 
 
 def read_volume_json(relative, *, optional=False, max_bytes=256 * 1024 * 1024):
@@ -2486,7 +2503,7 @@ def delivery_status(job_id: str, output: str = "outputs", download: bool = False
         delivery_service.validate_intent(intent, job_id)
         if intent["app_name"] != APP_NAME:
             raise ValueError("retry must use the original App")
-        modal.Function.from_name(APP_NAME, "deliver_pending").spawn([job_id], True)
+        modal.Function.from_name(APP_NAME, "deliver_committed").spawn([job_id], True)
     save_local_result(result, output, time.perf_counter(), download=download)
 
 
@@ -2571,26 +2588,15 @@ def main(image_path: str = "", output: str = "outputs", seed: int = 0, count: in
                  for job_id in ids]
     else:
         calls = [model.smoke.spawn(job_id, seed, delivery) for job_id in ids]
-    pending = []
-    notified_first = False
     errors = []
     with ThreadPoolExecutor(max_workers=min(download_workers, len(calls))) as executor:
         futures = [executor.submit(call.get) for call in calls]
-        try:
-            for future in as_completed(futures):
-                try:
-                    result = future.result()
-                    if result.get("delivery", {}).get("status") == "pending":
-                        pending.append(result["job_id"])
-                        if not notified_first or len(pending) >= 4:
-                            notify_delivery(pending)
-                            pending.clear()
-                            notified_first = True
-                    save_local_result(result, output, submitted, download=download)
-                except Exception as error:
-                    errors.append(error)
-                    print(f"JOB_OR_LOCAL_INDEX_FAILED {type(error).__name__}", flush=True)
-        finally:
-            notify_delivery(pending)
+        for future in as_completed(futures):
+            try:
+                result = future.result()
+                save_local_result(result, output, submitted, download=download)
+            except Exception as error:
+                errors.append(error)
+                print(f"JOB_OR_LOCAL_INDEX_FAILED {type(error).__name__}", flush=True)
     if errors:
         raise RuntimeError(f"{len(errors)} jobs or local index writes failed") from errors[0]
