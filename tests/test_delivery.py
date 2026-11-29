@@ -293,6 +293,24 @@ class DeliveryTests(unittest.TestCase):
             with self.assertRaises(FileNotFoundError):
                 m.deliver_committed_jobs(self.root, d.PRODUCTION_APP, ["missing"])
 
+    def test_manual_force_attempt_does_not_trigger_native_retry(self):
+        import modal_app as m
+
+        folder, intent = self.job()
+        failed = Mock()
+        failed.publish.side_effect = TimeoutError("temporary failure")
+        for _ in range(d.MAX_ATTEMPTS):
+            d.deliver_batch(self.root, d.PRODUCTION_APP, ["job1"],
+                            provider_factory=lambda _: failed, strict=True)
+        original = d.deliver_batch
+        def batch(*args, **kwargs):
+            return original(*args, **kwargs, provider_factory=lambda _: failed)
+        with patch.object(m, "artifacts") as volume, patch.object(d, "deliver_batch", side_effect=batch):
+            rows = m.deliver_committed_jobs(self.root, d.PRODUCTION_APP, ["job1"], force=True)
+            self.assertEqual(rows[0]["status"], "retry_wait")
+            volume.commit.assert_called_once()
+        self.assertEqual(d.read_json(folder / d.RETRY)["attempts"], 1)
+
     def test_native_retry_budget_and_permanent_failure(self):
         folder, intent = self.job()
         failed = Mock()

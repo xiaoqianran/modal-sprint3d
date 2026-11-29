@@ -23,7 +23,9 @@ model weights, mesh quality or existing artifact paths.
 - HF errors never request GPU inference. Delivery retries are independent from
   generation. Integrity mismatch fails closed; transient errors persist retry
   evidence before raising to Modal's native retry policy (five retries).
-  Explicit retry by job ID is available after exhaustion or cancellation.
+  Explicit retry by job ID is available after exhaustion or cancellation. Each
+  explicit retry performs one recovery attempt; it does not replay the force flag
+  through Modal's automatic retries.
 - Existing result.json files without an intent are not migrated or uploaded.
   A retry with an existing job ID cannot change the original delivery policy.
   No Volume originals, historical outputs, or HF objects are automatically

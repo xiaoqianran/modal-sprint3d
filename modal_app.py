@@ -2358,10 +2358,12 @@ def deliver_committed_jobs(root, app_name, job_ids, *, force=False):
     if rows:
         artifacts.commit()
     retry_ids = [row["job_id"] for row in rows if row["status"] == "retry_wait"]
-    if retry_ids:
+    if retry_ids and not force:
         # Raise only AFTER the durable retry/success receipts are committed.
         # On native retry, delivered and permanently failed siblings are skipped.
         raise RuntimeError("DELIVERY_RETRY_REQUIRED: " + ",".join(retry_ids))
+    # An explicit force request is a single recovery attempt. Replaying force
+    # through Modal's native retry policy would bypass the terminal state again.
     return rows
 
 
