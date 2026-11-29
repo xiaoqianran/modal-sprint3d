@@ -32,7 +32,7 @@ NAF_COMMIT = next(s["code"]["commit"] for s in MANIFEST["sources"] if s["name"] 
 from modal_wheels import (
     GPU, GPU_ARCH, GPU_CAPABILITY, GPU_CONFIG, GPU_PROFILE, CLOUD_PYTHON, CUDA_IMAGE, FA2_WHEEL, NATTEN_WHEEL,
     NVDIFFRAST_WHEEL, COMMUNITY_WHEELS, COMMUNITY_DEFAULT, BINARY_ONLY,
-    published_urls, wheel_hashes, url_hashes, kernel_cache_key, TORCH_UPGRADE, TORCH_INDEX, TORCH, TRITON,
+    published_urls, wheel_hashes, url_hashes, kernel_cache_key, native_key, native_wheel_image, read_manifest, TORCH_UPGRADE, TORCH_INDEX, TORCH, TRITON,
 )
 CPU = GPU_CONFIG["cpu"]
 GPU_PROFILE_ENV = {
@@ -212,8 +212,6 @@ image = (
     .apt_install("git", "ca-certificates", "build-essential", "ninja-build", "libgl1", "libglib2.0-0", "libegl1")
     .env({
         "CUDA_HOME": "/usr/local/cuda",
-        "TORCH_CUDA_ARCH_LIST": GPU_ARCH,
-        **GPU_PROFILE_ENV,
         "MAX_JOBS": "4",
         "NVCC_THREADS": "2",
     })
@@ -227,7 +225,119 @@ image = (
         NATTEN_WHEEL, find_links="https://whl.natten.org",
         extra_options="--no-deps --only-binary=:all:",
     )
-    # Test actual CUDA kernels before spending time on custom extensions.
+    .uv_pip_install(NVDIFFRAST_WHEEL, extra_options="--no-deps --only-binary=:all:")
+    # Modal's Python sysconfig can name clang++ as the default linker.
+    # Use the installed GCC toolchain for subsequent custom CUDA extensions.
+    .env({"CC": "gcc", "CXX": "g++", "LDSHARED": "g++ -shared", "LDCXXSHARED": "g++ -shared"})
+)
+# SM120 Triton matmul requires the patch release paired with Torch 2.7.1.
+# Keep upstream requirements-runtime.lock intact.
+image = image.uv_pip_install(
+    *TORCH_UPGRADE, extra_index_url=TORCH_INDEX,
+    extra_options="--index-strategy unsafe-best-match --only-binary=:all:",
+)
+for name, repo, commit in (
+    ("pipeline", "EasternJournalist/pipeline", "866f059d2a05cde05e4a52211ec5051fd5f276d6"),
+    ("moge", "microsoft/MoGe", "07444410f1e33f402353b99d6ccd26bd31e469e8"),
+):
+    image = image.run_commands(source_install(name, repo, commit))
+
+if COMMUNITY_DEFAULT:
+    image = image.uv_pip_install(*COMMUNITY_WHEELS, extra_options=BINARY_ONLY)
+
+image = (
+    image.add_local_file(ROOT / "env/patches/utils3d-moge2-compat.patch", "/tmp/utils3d.patch", copy=True)
+    .run_commands(
+        "git clone --quiet https://github.com/EasternJournalist/utils3d /tmp/utils3d"
+        " && git -C /tmp/utils3d checkout --quiet 9a4eb15e4021b67b12c460c7057d642626897ec8"
+        " && sed -i 's/\\r$//' /tmp/utils3d.patch && git -C /tmp/utils3d apply /tmp/utils3d.patch"
+        " && python -m pip install --no-deps --no-build-isolation /tmp/utils3d"
+        " && rm -rf /tmp/utils3d"
+    )
+)
+image = (image
+    .run_commands(
+        f"git clone --quiet --no-checkout https://github.com/TencentARC/Pixal3D.git {REMOTE}/third_party/Pixal3D"
+        f" && git -C {REMOTE}/third_party/Pixal3D checkout --quiet {PIXAL_COMMIT}"
+        f" && git -C {REMOTE}/third_party/Pixal3D submodule update --init --recursive --quiet"
+        f" && rm -rf {REMOTE}/third_party/Pixal3D/.git"
+    )
+    .run_commands(
+        f"git clone --quiet --no-checkout https://github.com/valeoai/NAF.git /opt/torch/hub/valeoai_NAF_{NAF_COMMIT}"
+        f" && git -C /opt/torch/hub/valeoai_NAF_{NAF_COMMIT} checkout --quiet {NAF_COMMIT}"
+        f" && rm -rf /opt/torch/hub/valeoai_NAF_{NAF_COMMIT}/.git"
+    )
+)
+
+# Shared parent image: no GPU name, compute capability, GPU checks or native binaries.
+common_image = image
+image = common_image.env({
+    "TORCH_CUDA_ARCH_LIST": GPU_ARCH,
+    "SPRINT3D_GPU_PROFILE": GPU_PROFILE,
+    "SPRINT3D_GPU_CONFIG": json.dumps(GPU_CONFIG, sort_keys=True),
+})
+if not COMMUNITY_DEFAULT:
+    for name, repo, commit, subdir in (
+        ("flexgemm", "JeffreyXiang/FlexGEMM", "6dd94a859c26ee8246888502eada3dd8ad85532e", ""),
+        ("cumesh", "JeffreyXiang/CuMesh", "12289e1062f0603f2f0d0771b02e1395d247f26f", ""),
+        ("o-voxel", "microsoft/TRELLIS.2", "de38fdd4082638cb4e6d2285f2e215280bd3f485", "o-voxel"),
+    ):
+        image = image.run_commands(source_install(name, repo, commit, subdir))
+wheel_base = image
+native_directory = os.environ.get("SPRINT3D_NATIVE_WHEEL_DIR") if modal.is_local() else None
+if native_directory:
+    directory = Path(native_directory)
+    hashes = read_manifest(directory, native_key())["sha256"]
+    image = (image.add_local_dir(directory, "/tmp/sprint3d-wheels", copy=True,
+                                ignore=["*.json", "*.txt"])
+             .run_commands(
+                 "cd /tmp/sprint3d-wheels && printf '%s\\n' "
+                 + " ".join(f"'{digest}  {name}'" for name, digest in sorted(hashes.items()))
+                 + " | sha256sum -c - && python -m pip install --no-index --no-deps ./*.whl"
+             )
+             .env({"SPRINT3D_NATIVE_WHEEL_HASHES": json.dumps(hashes, sort_keys=True)}))
+elif (urls := published_urls() if modal.is_local() else ()):
+    image = (image.uv_pip_install(*urls, extra_options=BINARY_ONLY)
+             .env({"SPRINT3D_NATIVE_WHEEL_HASHES": json.dumps(url_hashes(urls), sort_keys=True)}))
+else:
+    # Keep the two exact wheel files in the immutable image rather than throwing
+    # away pip's build artifacts. modal_wheels build reuses these same layers.
+    image = native_wheel_image(wheel_base).run_commands(
+        "python - <<'PY'\n"
+        "import hashlib, json; from pathlib import Path\n"
+        "wheels = sorted(Path('/opt/wheels').glob('*/*.whl'))\n"
+        "assert len(wheels) == 2\n"
+        "hashes = {p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in wheels}\n"
+        "Path('/opt/wheels/sha256.json').write_text(json.dumps(hashes, sort_keys=True))\n"
+        "PY"
+    )
+
+
+def installed_native_hashes():
+    locked = os.environ.get("SPRINT3D_NATIVE_WHEEL_HASHES")
+    if locked:
+        return json.loads(locked)
+    path = Path("/opt/wheels/sha256.json")
+    return json.loads(path.read_text()) if path.is_file() else {}
+
+
+def selected_kernel_seed() -> dict:
+    if (not modal.is_local() or native_directory or not published_urls()
+            or os.environ.get("SPRINT3D_DISABLE_KERNEL_CACHE") == "1" or not KERNEL_CACHE_SEED):
+        return {}
+    key = kernel_cache_key()
+    trial_sha = os.environ.get("SPRINT3D_TRIAL_KERNEL_SEED_SHA", "")
+    if trial_sha:
+        if not APP_NAME.startswith("modal-sprint3d-trial-") or not re.fullmatch(r"[a-f0-9]{64}", trial_sha):
+            raise ValueError("invalid trial kernel seed override")
+        return {"key": key, "sha256": trial_sha}
+    if KERNEL_CACHE_SEED.get("key") != key:
+        return {}
+    return KERNEL_CACHE_SEED
+
+
+image = (image
+    # Test actual CUDA kernels against the final production dependency versions.
     .run_commands(
         "python - <<'PY'\n"
         "import torch, flash_attn, natten\n"
@@ -247,7 +357,6 @@ image = (
         "PY",
         gpu=GPU,
     )
-    .uv_pip_install(NVDIFFRAST_WHEEL, extra_options="--no-deps --only-binary=:all:")
     .run_commands(
         "python - <<'PY'\n"
         "import torch, nvdiffrast.torch as dr\n"
@@ -260,89 +369,6 @@ image = (
         "print('GPU_RASTER_WHEEL_CHECK_OK', flush=True)\n"
         "PY",
         gpu=GPU,
-    )
-    # Modal's Python sysconfig can name clang++ as the default linker.
-    # Use the installed GCC toolchain for subsequent custom CUDA extensions.
-    .env({"CC": "gcc", "CXX": "g++", "LDSHARED": "g++ -shared", "LDCXXSHARED": "g++ -shared"})
-)
-# SM120 Triton matmul requires the patch release paired with Torch 2.7.1.
-# Keep upstream requirements-runtime.lock intact.
-image = image.uv_pip_install(
-    *TORCH_UPGRADE, extra_index_url=TORCH_INDEX,
-    extra_options="--index-strategy unsafe-best-match --only-binary=:all:",
-)
-wheel_base = image
-for name, repo, commit, subdir in (
-    ("flexgemm", "JeffreyXiang/FlexGEMM", "6dd94a859c26ee8246888502eada3dd8ad85532e", ""),
-    ("cumesh", "JeffreyXiang/CuMesh", "12289e1062f0603f2f0d0771b02e1395d247f26f", ""),
-    ("o-voxel", "microsoft/TRELLIS.2", "de38fdd4082638cb4e6d2285f2e215280bd3f485", "o-voxel"),
-    ("pipeline", "EasternJournalist/pipeline", "866f059d2a05cde05e4a52211ec5051fd5f276d6", ""),
-    ("moge", "microsoft/MoGe", "07444410f1e33f402353b99d6ccd26bd31e469e8", ""),
-):
-    if COMMUNITY_DEFAULT and name in ("flexgemm", "cumesh", "o-voxel"):
-        continue
-    image = image.run_commands(source_install(name, repo, commit, subdir))
-
-if COMMUNITY_DEFAULT:
-    image = image.uv_pip_install(*COMMUNITY_WHEELS, extra_options=BINARY_ONLY)
-
-image = (
-    image.add_local_file(ROOT / "env/patches/utils3d-moge2-compat.patch", "/tmp/utils3d.patch", copy=True)
-    .run_commands(
-        "git clone --quiet https://github.com/EasternJournalist/utils3d /tmp/utils3d"
-        " && git -C /tmp/utils3d checkout --quiet 9a4eb15e4021b67b12c460c7057d642626897ec8"
-        " && sed -i 's/\\r$//' /tmp/utils3d.patch && git -C /tmp/utils3d apply /tmp/utils3d.patch"
-        " && python -m pip install --no-deps --no-build-isolation /tmp/utils3d"
-        " && rm -rf /tmp/utils3d"
-    )
-)
-native_directory = os.environ.get("SPRINT3D_NATIVE_WHEEL_DIR") if modal.is_local() else None
-if native_directory:
-    directory = Path(native_directory)
-    hashes = wheel_hashes(directory)
-    image = (image.add_local_dir(directory, "/tmp/sprint3d-wheels", copy=True,
-                                ignore=["*.json", "*.txt"])
-             .run_commands(
-                 "cd /tmp/sprint3d-wheels && printf '%s\\n' "
-                 + " ".join(f"'{digest}  {name}'" for name, digest in sorted(hashes.items()))
-                 + " | sha256sum -c - && python -m pip install --no-index --no-deps ./*.whl"
-             )
-             .env({"SPRINT3D_NATIVE_WHEEL_HASHES": json.dumps(hashes, sort_keys=True)}))
-elif (urls := published_urls() if modal.is_local() else ()):
-    image = (image.uv_pip_install(*urls, extra_options=BINARY_ONLY)
-             .env({"SPRINT3D_NATIVE_WHEEL_HASHES": json.dumps(url_hashes(urls), sort_keys=True)}))
-else:
-    image = (image
-        .add_local_dir(ROOT / "native", "/tmp/native", copy=True, ignore=["build", "**/__pycache__"])
-        .run_commands("find /tmp/native -type f \\( -name '*.sh' -o -name '*.patch' \\) -exec sed -i 's/\\r$//' {} + && WORK_DIR=/tmp/native-build bash /tmp/native/build_native.sh && rm -rf /tmp/native-build /tmp/native")
-    )
-
-def selected_kernel_seed() -> dict:
-    if (not modal.is_local() or native_directory or not published_urls()
-            or os.environ.get("SPRINT3D_DISABLE_KERNEL_CACHE") == "1" or not KERNEL_CACHE_SEED):
-        return {}
-    key = kernel_cache_key()
-    trial_sha = os.environ.get("SPRINT3D_TRIAL_KERNEL_SEED_SHA", "")
-    if trial_sha:
-        if not APP_NAME.startswith("modal-sprint3d-trial-") or not re.fullmatch(r"[a-f0-9]{64}", trial_sha):
-            raise ValueError("invalid trial kernel seed override")
-        return {"key": key, "sha256": trial_sha}
-    if KERNEL_CACHE_SEED.get("key") != key:
-        return {}
-    return KERNEL_CACHE_SEED
-
-
-image = (image
-    .run_commands(
-        f"git clone --quiet --no-checkout https://github.com/TencentARC/Pixal3D.git {REMOTE}/third_party/Pixal3D"
-        f" && git -C {REMOTE}/third_party/Pixal3D checkout --quiet {PIXAL_COMMIT}"
-        f" && git -C {REMOTE}/third_party/Pixal3D submodule update --init --recursive --quiet"
-        f" && rm -rf {REMOTE}/third_party/Pixal3D/.git"
-    )
-    .run_commands(
-        f"git clone --quiet --no-checkout https://github.com/valeoai/NAF.git /opt/torch/hub/valeoai_NAF_{NAF_COMMIT}"
-        f" && git -C /opt/torch/hub/valeoai_NAF_{NAF_COMMIT} checkout --quiet {NAF_COMMIT}"
-        f" && rm -rf /opt/torch/hub/valeoai_NAF_{NAF_COMMIT}/.git"
     )
     .run_commands(
         "python -c \"import torch, flex_gemm, cumesh, o_voxel, nvdiffrast.torch, moge, utils3d, flash_attn, natten, fpng, sprint3d_cumesh, sprint3d_cubvh; assert torch.version.cuda == '12.8'; assert hasattr(utils3d.pt, 'depth_map_to_point_map')\"",
@@ -2155,7 +2181,7 @@ class Sprint3DModel:
                 "attention": self.model.info.get("fast_attention_backend"),
                 "gpu": GPU, "gpu_arch": GPU_ARCH, "python": CLOUD_PYTHON,
                 "torch": TORCH, "triton": TRITON,
-                "native_wheel_hashes": json.loads(os.environ.get("SPRINT3D_NATIVE_WHEEL_HASHES", "{}")),
+                "native_wheel_hashes": installed_native_hashes(),
                 "pipeline_wall_s": pipeline_done - started,
                 "instance_id": self.instance_id, "request_index": self.request_index,
                 "input_prepare_mode": input_prepare_mode,

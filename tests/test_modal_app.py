@@ -278,6 +278,29 @@ class ModalAdapterTests(unittest.TestCase):
             with patch.object(w, "BUILD_RECIPE", "changed"):
                 self.assertEqual(w.published_urls(), ())
 
+    def test_profile_native_keys_and_locks_are_isolated(self):
+        # Recompute both keys from the same pinned native tree; the original
+        # immutable SM120 release must remain usable after adding SM89.
+        with patch.object(w, "GPU_ARCH", "12.0"):
+            pro_key = w.native_key()
+            self.assertEqual(pro_key, w.PUBLISHED_NATIVE_PRO6000["key"])
+            self.assertIn("-sm120-", w.release_tag(pro_key))
+        with patch.object(w, "GPU_ARCH", "8.9"):
+            ada_key = w.native_key()
+            self.assertNotEqual(ada_key, pro_key)
+            self.assertIn("-sm89-", w.release_tag(ada_key))
+            with patch.object(w, "PUBLISHED_NATIVE", w.PUBLISHED_NATIVE_PRO6000):
+                self.assertEqual(w.published_urls(), ())
+
+    def test_local_wheel_cache_rejects_cross_architecture_manifest(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            (root / "manifest.json").write_text(json.dumps({
+                "key": w.native_key(), "gpu_arch": "12.0" if w.GPU_ARCH == "8.9" else "8.9",
+            }))
+            with self.assertRaisesRegex(RuntimeError, "manifest"):
+                w.read_manifest(root, w.native_key())
+
     def test_pinned_build(self):
         command = m.source_install("test", "owner/repo", "abc", "subdir")
         self.assertIn("checkout --quiet abc", command)

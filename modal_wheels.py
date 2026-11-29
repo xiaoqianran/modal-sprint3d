@@ -52,7 +52,9 @@ COMMUNITY_WHEELS = (
 # The three community wheels passed full SM120 GLB inference.
 COMMUNITY_DEFAULT = True
 # Rewritten by publish only after verified GitHub publication.
-PUBLISHED_NATIVE = {'key': '0a8ed33c829768be36b46bbec316f5961eb213584d8fafa06a9e93ec9a92f7ff', 'urls': ['https://github.com/xiaoqianran/modal-sprint3d/releases/download/wheels-py311-torch271-cu128-sm120-0a8ed33c829768be/sprint3d_cubvh-0.1.2-cp311-cp311-linux_x86_64.whl#sha256=3f2e21e8b97e5c6099af37a6ff453c3e3bd3d675d0634c11c50c68aabae9e26e', 'https://github.com/xiaoqianran/modal-sprint3d/releases/download/wheels-py311-torch271-cu128-sm120-0a8ed33c829768be/sprint3d_cumesh-0.0.1-cp311-cp311-linux_x86_64.whl#sha256=4227cc826060ec8c983cc8f26e9ccda6800144466716c4a1286de47a0e6c9911']}  # native-release-lock
+PUBLISHED_NATIVE_PRO6000 = {'key': '0a8ed33c829768be36b46bbec316f5961eb213584d8fafa06a9e93ec9a92f7ff', 'urls': ['https://github.com/xiaoqianran/modal-sprint3d/releases/download/wheels-py311-torch271-cu128-sm120-0a8ed33c829768be/sprint3d_cubvh-0.1.2-cp311-cp311-linux_x86_64.whl#sha256=3f2e21e8b97e5c6099af37a6ff453c3e3bd3d675d0634c11c50c68aabae9e26e', 'https://github.com/xiaoqianran/modal-sprint3d/releases/download/wheels-py311-torch271-cu128-sm120-0a8ed33c829768be/sprint3d_cumesh-0.0.1-cp311-cp311-linux_x86_64.whl#sha256=4227cc826060ec8c983cc8f26e9ccda6800144466716c4a1286de47a0e6c9911']}  # native-release-lock-pro6000
+PUBLISHED_NATIVE_L40S = {}  # native-release-lock-l40s
+PUBLISHED_NATIVE = PUBLISHED_NATIVE_PRO6000 if GPU_PROFILE == "pro6000" else PUBLISHED_NATIVE_L40S
 NATIVE_NAMES = ("sprint3d_cubvh", "sprint3d_cumesh")
 BUILD_RECIPE = "wheel-v2-notices"
 
@@ -200,6 +202,22 @@ def distribution_notices(raw: bytes) -> bytes:
     return header.encode() + raw
 
 
+def native_wheel_image(wheel_base):
+    """One immutable wheel layer per patched extension, shared by deploy/build."""
+    image = (wheel_base.add_local_dir(ROOT / "native", "/tmp/wheel-native", copy=True,
+                                     ignore=["build", "**/__pycache__"])
+             .run_commands("python - <<'PY'\n" + _CAPTURE + "\nPY"))
+    for target in ("cubvh", "cumesh"):
+        image = image.run_commands(
+            f"set -e; export WHEEL_DIR=/opt/wheels/{target}; mkdir -p \"$WHEEL_DIR\""
+            f" && WORK_DIR=/tmp/native-wheel-build bash /tmp/wheel-native/build_native.sh --only {target}",
+            "python - <<'PY'\n" + f"import os; os.environ['WHEEL_DIR']='/opt/wheels/{target}'\n"
+            + _NOTICES + "\nPY",
+            "rm -rf /tmp/native-wheel-build",
+        )
+    return image
+
+
 def collect_wheels():
     base = Path("/opt/wheels")
     return {str(p.relative_to(base)): p.read_bytes()
@@ -208,7 +226,8 @@ def collect_wheels():
 
 def read_manifest(directory: Path, key: str) -> dict:
     saved = json.loads((directory / "manifest.json").read_text(encoding="utf-8"))
-    if (saved["key"] != key or saved["sha256"] != wheel_hashes(directory)
+    if (saved["key"] != key or saved.get("gpu_arch") != GPU_ARCH
+            or saved["sha256"] != wheel_hashes(directory)
             or digest((directory / "THIRD_PARTY_LICENSES.txt").read_bytes()) != saved["licenses_sha256"]):
         raise RuntimeError("wheel cache does not match its manifest")
     return saved
@@ -238,17 +257,7 @@ def build(directory: Path) -> dict:
     import modal
     from modal_app import wheel_base
 
-    image = (wheel_base.add_local_dir(ROOT / "native", "/tmp/wheel-native", copy=True,
-                                     ignore=["build", "**/__pycache__"])
-             .run_commands("python - <<'PY'\n" + _CAPTURE + "\nPY"))
-    for target in ("cubvh", "cumesh"):
-        image = image.run_commands(
-            f"set -e; export WHEEL_DIR=/opt/wheels/{target}; mkdir -p \"$WHEEL_DIR\""
-            f" && WORK_DIR=/tmp/native-wheel-build bash /tmp/wheel-native/build_native.sh --only {target}",
-            "python - <<'PY'\n" + f"import os; os.environ['WHEEL_DIR']='/opt/wheels/{target}'\n"
-            + _NOTICES + "\nPY",
-            "rm -rf /tmp/native-wheel-build",
-        )
+    image = native_wheel_image(wheel_base)
     app = modal.App("modal-sprint3d-wheel-build")
 
     collect = app.function(image=image, cpu=1, memory=1024, timeout=120)(collect_wheels)
@@ -306,6 +315,7 @@ def verification_key() -> str:
     files = [ROOT / "modal_app.py", ROOT / "weights/sources.json", ROOT / "env/requirements-runtime.lock"]
     files += sorted((ROOT / "src/sprint3d").rglob("*.py"))
     return digest(json.dumps({
+        "gpu": [GPU, GPU_ARCH, native_key()],
         "files": {p.relative_to(ROOT).as_posix(): digest(p.read_bytes().replace(b"\r\n", b"\n"))
                   for p in files},
         "wheels": [FA2_WHEEL, NATTEN_WHEEL, NVDIFFRAST_WHEEL,
@@ -435,8 +445,10 @@ def publish(directory: Path, manifest: dict) -> None:
     lock = {"key": manifest["key"], "urls": urls}
     path = ROOT / "modal_wheels.py"
     s = path.read_text(encoding="utf-8")
-    s, count = re.subn(r"(?m)^PUBLISHED_NATIVE = .*  # native-release-lock$",
-                       lambda _: f"PUBLISHED_NATIVE = {lock!r}  # native-release-lock", s)
+    symbol = "PUBLISHED_NATIVE_" + GPU_PROFILE.upper()
+    marker = "native-release-lock-" + GPU_PROFILE
+    s, count = re.subn(rf"(?m)^{symbol} = .*  # {marker}$",
+                       lambda _: f"{symbol} = {lock!r}  # {marker}", s)
     if count != 1:
         raise RuntimeError("published wheels lock marker missing")
     path.write_text(s, encoding="utf-8", newline="\n")
