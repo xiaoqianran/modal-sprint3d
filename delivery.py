@@ -102,7 +102,7 @@ def compact_result(result):
     """Small RPC result; full diagnostics remain in the Volume."""
     keys = ("job_id", "path", "size", "sha256", "request", "timings", "load_s",
             "pipeline_wall_s", "delivery_timings", "instance_id", "snapshot_capture_id",
-            "smoke", "cache_hit")
+            "smoke", "cache_hit", "native_wheel_hashes")
     value = {key: result[key] for key in keys if key in result}
     value["status"] = "persisted"
     intent = result.get("delivery_intent")

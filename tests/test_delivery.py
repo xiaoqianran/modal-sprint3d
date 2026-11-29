@@ -42,6 +42,13 @@ class MemoryBucket:
 
 
 class DeliveryTests(unittest.TestCase):
+    def test_compact_result_preserves_exact_native_wheel_hashes(self):
+        hashes = {"sprint3d_cubvh.whl": "a" * 64, "sprint3d_cumesh.whl": "b" * 64}
+        result = d.compact_result({"job_id": "job", "path": "jobs/job/output.glb",
+                                   "size": 16, "sha256": "c" * 64,
+                                   "native_wheel_hashes": hashes})
+        self.assertEqual(result["native_wheel_hashes"], hashes)
+
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)

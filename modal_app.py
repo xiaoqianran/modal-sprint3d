@@ -2269,8 +2269,13 @@ class Sprint3DModel:
 
     @modal.method()
     def smoke(self, job_id: str, seed: int = 0, delivery: str = "volume") -> dict:
-        return dispatch_committed_delivery(
-            self._smoke_sample(self._samples()[0], job_id, seed, delivery=delivery))
+        report = self._smoke_sample(self._samples()[0], job_id, seed, delivery=delivery)
+        compact = dispatch_committed_delivery(report)
+        # Exact-wheel release verification needs the actual GLB quality and
+        # binary-lock evidence; keep this richer payload on the smoke-only API.
+        compact.update({key: report[key] for key in
+                        ("stats", "gpu", "attention", "native_wheel_hashes") if key in report})
+        return compact
 
     @modal.method()
     def benchmark(self, batch_id: str, same: int = 6, varied: int = 10, seed: int = 0, return_receipt: bool = False):
