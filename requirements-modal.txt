@@ -1,1 +1,2 @@
 modal[api-proxy-support]>=1.6.4,<2
+modal-benchmark==1.5.1

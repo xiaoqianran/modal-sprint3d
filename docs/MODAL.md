@@ -505,6 +505,9 @@ uv pip install --python .venv\Scripts\python.exe -r requirements-modal.txt
 
 The Python 3.12 client is separate from the upstream Python 3.10 package;
 do not install the full Sprint3D package on Windows. No GPU is needed locally.
+The local SDK also pins modal-benchmark 1.5.1 for shared tooling; the existing
+prepare_weights pipeline still uses the pinned upstream downloader and SHA-256
+manifest. Do not install modal-benchmark into the Python 3.10 GPU image.
 
 ## Prepare, smoke test, deploy
 
