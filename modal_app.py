@@ -158,6 +158,7 @@ def weights_ready(root: Path) -> bool:
 download_image = (
     modal.Image.debian_slim(python_version="3.12")
     .uv_pip_install("huggingface_hub[hf_xet]==0.36.2")
+    .env(GPU_PROFILE_ENV)
     .add_local_file(ROOT / "weights/sources.json", f"{REMOTE}/weights/sources.json")
     .add_local_python_source("modal_wheels", "delivery", "hf_bucket")
     .add_local_file(ROOT / "scripts/download_weights.py", f"{REMOTE}/scripts/download_weights.py")
