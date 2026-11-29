@@ -138,6 +138,32 @@ Modal app: https://modal.com/apps/huaianer/main/ap-GavnChGVol1lDmEQKME6ZW
 Do not sum overlapping timings. First-inference measurements include JIT and
 autotuning costs; they are not warm performance.
 
+## GPU profiles and reusable build layers
+
+The default is `l40s` (SM89). `pro6000` (SM120) remains an independent rollback
+profile. Both configuration files are versioned in `env/gpu-*.json`. Set
+`SPRINT3D_GPU_PROFILE=pro6000` before deploy to explicitly select the old GPU.
+The CUDA/Python/Torch/Triton versions currently match, so a single shared parent
+image contains all GPU-independent installation steps and community wheels.
+Only the target architecture, custom CUDA wheel layers, hardware validation and
+runtime configuration branch from the common image.
+
+The original SM120 GitHub release lock remains unchanged. A missing SM89 lock
+builds the two pinned native wheels in separate immutable Modal image layers;
+`modal_wheels.py build` reuses those layers and collects the wheel files and
+notices into the architecture-specific `.wheel-cache/<native_key>` directory.
+Production may install a verified local manifest via `SPRINT3D_NATIVE_WHEEL_DIR`.
+Neither profile can reuse the other's native key or executable kernel seed.
+Public publication remains gated on exact-wheel GLB validation and license
+review; a successful local/Modal build alone does not publish a release.
+
+```powershell
+$env:SPRINT3D_GPU_PROFILE = "l40s"
+.venv\Scripts\python.exe modal_wheels.py build
+.venv\Scripts\python.exe -m modal deploy modal_app.py::app
+# Rollback: set SPRINT3D_GPU_PROFILE to pro6000 before deploy.
+```
+
 ## Single-container benchmark
 
 ```powershell
