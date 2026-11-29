@@ -22,8 +22,8 @@
     "@types/node": "22.15.30",
     "@types/three": "0.180.0",
     "typescript": "5.9.3",
-    "vite": "7.2.2",
-    "vitest": "3.2.4",
+    "vite": "7.3.8",
+    "vitest": "4.1.12",
     "wrangler": "4.169.0"
   }
 }
