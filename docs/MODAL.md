@@ -13,8 +13,24 @@ The initial Torch 2.7.0/NATTEN 0.21.0 combination passed attention probes,
 but Triton 3.3.0 failed on SM120 during real sparse convolution. The Modal
 runtime now uses Torch 2.7.1+cu128, torchvision 0.22.1 and Triton 3.3.1
 without changing the upstream lock. Hopper-only FlashAttention-3 is not built.
-The lightweight CPU downloader uses Python 3.12. The Python 3.11 full
-inference pipeline passed the real SM120 GLB smoke test described below.
+The lightweight CPU downloader and Modal CLI use Python 3.12. The full
+inference image uses Python 3.11. The upstream Conda research environment
+remains Python 3.10.21; the package metadata supports both Python 3.10 and 3.11.
+Do not install the Modal SDK into the Python 3.10 research environment: Modal
+1.6.4 warns that Python 3.10 support is ending, and Modal 1.7 removes it.
+Use the Python 3.12 `.venv-client` for deployments and a Python 3.11 test
+environment for tests that import the Modal adapter.
+
+Create the Python 3.11 test environment from the repository root:
+
+```bash
+uv venv --python 3.11 .venv-test
+uv pip install --python .venv-test/bin/python \
+  --index-url https://download.pytorch.org/whl/cpu \
+  --extra-index-url https://pypi.org/simple \
+  -e '.[test]' -r requirements-modal.txt
+.venv-test/bin/python -m pytest -q tests eval/tests
+```
 
 ## Validated GPU compatibility (2026-11-28)
 
@@ -75,10 +91,10 @@ service is used.
 Run from the repository root with the local Modal SDK environment:
 
 ```powershell
-.venv\Scripts\python.exe modal_wheels.py build
-.venv\Scripts\python.exe modal_wheels.py verify
+.venv-client\Scripts\python.exe modal_wheels.py build
+.venv-client\Scripts\python.exe modal_wheels.py verify
 # Only after reviewing the captured upstream/submodule redistribution licenses:
-.venv\Scripts\python.exe modal_wheels.py publish --license-reviewed
+.venv-client\Scripts\python.exe modal_wheels.py publish --license-reviewed
 ```
 
 The build key includes pinned runtime lock, native installer, aliasing code,

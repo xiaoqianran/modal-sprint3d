@@ -10,7 +10,7 @@ readme = "README.md"
 license = "Apache-2.0"
 license-files = ["LICENSE", "NOTICE", "THIRD_PARTY_LICENSES.md"]
 authors = [{ name = "Alaya Lab" }]
-requires-python = ">=3.10,<3.11"
+requires-python = ">=3.10,<3.12"
 # Versions of the measured environment (docs/INSTALL.md). Packages built from source
 # (CUDA extensions, FlashAttention) are listed in docs/INSTALL.md and are not resolved by pip here:
 #   FlexGEMM      github.com/JeffreyXiang/FlexGEMM     @ 6dd94a859c26ee8246888502eada3dd8ad85532e  (flex_gemm 1.0.0)
