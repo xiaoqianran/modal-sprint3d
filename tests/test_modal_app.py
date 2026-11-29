@@ -271,6 +271,25 @@ class ModalAdapterTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "validation missing"):
                 w.record_verification(root, manifest, out)
 
+    def test_exact_wheel_evidence_success_and_corrupt_glb(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            job = root / "output" / "job"
+            job.mkdir(parents=True)
+            manifest = {"key": "key", "sha256": {"native.whl": "a"}}
+            data = b"verified glb" * 100000
+            (job / "output.glb").write_bytes(data)
+            result = {"job_id": "job", "native_wheel_hashes": manifest["sha256"],
+                      "smoke": {"passed": True}, "sha256": hashlib.sha256(data).hexdigest(),
+                      "timings": {}, "stats": {}, "load_s": 1.0}
+            (job / "result.json").write_text(json.dumps(result))
+            evidence = w.record_verification(root, manifest, root / "output")
+            self.assertEqual(evidence["results"][0]["glb_sha256"], result["sha256"])
+            self.assertEqual(json.loads((root / "verification.json").read_text()), evidence)
+            (job / "output.glb").write_bytes(data[:-1] + b"x")
+            with self.assertRaisesRegex(RuntimeError, "hash mismatch"):
+                w.record_verification(root, manifest, root / "output")
+
     def test_published_native_key_gate(self):
         urls = ["https://example.invalid/wheel.whl#sha256=test"]
         with patch.object(w, "PUBLISHED_NATIVE", {"key": w.native_key(), "urls": urls}):

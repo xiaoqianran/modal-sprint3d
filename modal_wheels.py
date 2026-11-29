@@ -16,6 +16,8 @@ from urllib.parse import unquote, urlsplit
 import sys
 from tempfile import TemporaryDirectory
 
+from hf_bucket import sha256_file
+
 ROOT = Path(__file__).resolve().parent
 REPO = "xiaoqianran/modal-sprint3d"
 GPU_PROFILE = os.environ.get("SPRINT3D_GPU_PROFILE", "l40s")
@@ -112,7 +114,7 @@ def wheel_hashes(directory: Path) -> dict[str, str]:
         raise RuntimeError("expected exactly the two Sprint3D native wheels")
     if any(not p.name.endswith("-cp311-cp311-linux_x86_64.whl") for p in paths):
         raise RuntimeError("unexpected native wheel ABI")
-    return {p.name: digest(p.read_bytes()) for p in paths}
+    return {p.name: sha256_file(p) for p in paths}
 
 
 # The original native script is never edited in the repository. The temporary
@@ -334,8 +336,7 @@ def record_verification(directory: Path, manifest: dict, output: Path) -> dict:
             raise RuntimeError("smoke did not use the requested wheels")
         if not result.get("smoke", {}).get("passed"):
             raise RuntimeError("full GLB validation missing")
-        with (receipt.parent / "output.glb").open("rb") as f:
-            actual = hashlib.file_digest(f, "sha256").hexdigest()
+        actual = sha256_file(receipt.parent / "output.glb")
         if actual != result["sha256"]:
             raise RuntimeError("smoke GLB hash mismatch")
         results.append({"job_id": result["job_id"], "glb_sha256": actual,
@@ -427,7 +428,7 @@ def publish(directory: Path, manifest: dict) -> None:
     current = remote()
     existing = {a["name"]: a for a in current["assets"]}
     for p in files:
-        expected = "sha256:" + digest(p.read_bytes())
+        expected = "sha256:" + sha256_file(p)
         if p.name in existing:
             if existing[p.name].get("digest") != expected:
                 raise RuntimeError(f"remote asset collision: {p.name}")
@@ -437,7 +438,7 @@ def publish(directory: Path, manifest: dict) -> None:
             gh("release", "upload", tag, str(p), "--repo", REPO)
     current = remote()
     actual = {a["name"]: a.get("digest") for a in current["assets"]}
-    if any(actual.get(p.name) != "sha256:" + digest(p.read_bytes()) for p in files):
+    if any(actual.get(p.name) != "sha256:" + sha256_file(p) for p in files):
         raise RuntimeError("GitHub asset digest verification failed")
     if current["draft"]:
         gh("release", "edit", tag, "--repo", REPO, "--draft=false", "--latest=false")
