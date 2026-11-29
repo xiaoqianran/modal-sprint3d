@@ -359,7 +359,8 @@ def verify(directory: Path, manifest: dict, output: Path | None = None) -> dict:
                PYTHONUTF8="1", PYTHONIOENCODING="utf-8")
     with TemporaryDirectory() as temporary:
         subprocess.run([sys.executable, "-m", "modal", "run", "modal_app.py::main",
-                        "--count", "1", "--output", temporary], cwd=ROOT, env=env, check=True)
+                        "--count", "1", "--delivery", "volume", "--download",
+                        "--output", temporary], cwd=ROOT, env=env, check=True)
         return record_verification(directory, manifest, Path(temporary))
 
 
