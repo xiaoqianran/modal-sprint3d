@@ -35,6 +35,10 @@ from modal_wheels import (
     published_urls, wheel_hashes, url_hashes, kernel_cache_key, TORCH_UPGRADE, TORCH_INDEX, TORCH, TRITON,
 )
 CPU = GPU_CONFIG["cpu"]
+GPU_PROFILE_ENV = {
+    "SPRINT3D_GPU_PROFILE": GPU_PROFILE,
+    "SPRINT3D_GPU_CONFIG": json.dumps(GPU_CONFIG, sort_keys=True),
+}
 MAX_IMAGE_BYTES = 20 * 1024 * 1024
 GPU_LOAD_MODES = ("gpu", "gpu_stream")
 # Only the explicit emergency production rollback changes this default.
@@ -209,8 +213,7 @@ image = (
     .env({
         "CUDA_HOME": "/usr/local/cuda",
         "TORCH_CUDA_ARCH_LIST": GPU_ARCH,
-        "SPRINT3D_GPU_PROFILE": GPU_PROFILE,
-        "SPRINT3D_GPU_CONFIG": json.dumps(GPU_CONFIG, sort_keys=True),
+        **GPU_PROFILE_ENV,
         "MAX_JOBS": "4",
         "NVCC_THREADS": "2",
     })
@@ -2288,7 +2291,10 @@ class Sprint3DModel:
 delivery_image = (
     modal.Image.debian_slim(python_version="3.12")
     .uv_pip_install("huggingface-hub>=2.4,<3", index_url="https://pypi.org/simple")
-    .env({"SPRINT3D_APP_NAME": APP_NAME, "SPRINT3D_HF_BUCKET": HF_BUCKET})
+    # modal_wheels is imported by this CPU-only image too; it needs the same
+    # selected profile even though no CUDA runtime is installed here.
+    .env({"SPRINT3D_APP_NAME": APP_NAME, "SPRINT3D_HF_BUCKET": HF_BUCKET,
+          **GPU_PROFILE_ENV})
     .add_local_file(ROOT / "weights/sources.json", f"{REMOTE}/weights/sources.json")
     .add_local_python_source("modal_wheels", "modal_mesh", "delivery", "hf_bucket")
 )

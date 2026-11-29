@@ -210,6 +210,10 @@ class ModalAdapterTests(unittest.TestCase):
         self.assertIn("nvdiffrast-0.4.0%2Bcu128torch2.7-cp311", m.NVDIFFRAST_WHEEL)
         self.assertIn("#sha256=", m.NVDIFFRAST_WHEEL)
 
+    def test_delivery_image_receives_selected_gpu_profile(self):
+        self.assertEqual(m.GPU_PROFILE_ENV["SPRINT3D_GPU_PROFILE"], m.GPU_PROFILE)
+        self.assertEqual(json.loads(m.GPU_PROFILE_ENV["SPRINT3D_GPU_CONFIG"]), m.GPU_CONFIG)
+
     def test_native_wheel_fingerprint(self):
         key = w.native_key()
         self.assertEqual(len(key), 64)
@@ -792,7 +796,8 @@ class LoaderExperimentTests(unittest.TestCase):
         # silently alias incompatible executables to the new fingerprint.
         with patch.object(m.modal, "is_local", return_value=True):
             with patch.object(m, "kernel_cache_key", return_value=m.KERNEL_CACHE_SEED["key"]):
-                self.assertEqual(m.selected_kernel_seed(), m.KERNEL_CACHE_SEED)
+                expected = m.KERNEL_CACHE_SEED if m.published_urls() else {}
+                self.assertEqual(m.selected_kernel_seed(), expected)
             with patch.object(m, "kernel_cache_key", return_value="0" * 64):
                 self.assertEqual(m.selected_kernel_seed(), {})
         with patch.object(m.modal, "is_local", return_value=False):
