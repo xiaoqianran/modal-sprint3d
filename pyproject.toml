@@ -53,7 +53,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-test = ["pytest>=8"]
+test = ["pytest>=8", "matplotlib==3.10.9"]
 
 [tool.setuptools.packages.find]
 where = ["src"]
