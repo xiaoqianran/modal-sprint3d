@@ -222,10 +222,7 @@ image = (
         extra_options="--index-strategy unsafe-best-match",
     )
     .uv_pip_install(FA2_WHEEL, extra_options="--no-deps --only-binary=:all:")
-    .uv_pip_install(
-        NATTEN_WHEEL, find_links="https://whl.natten.org",
-        extra_options="--no-deps --only-binary=:all:",
-    )
+    .uv_pip_install(NATTEN_WHEEL, extra_options="--no-deps --only-binary=:all:")
     .uv_pip_install(NVDIFFRAST_WHEEL, extra_options="--no-deps --only-binary=:all:")
     # Modal's Python sysconfig can name clang++ as the default linker.
     # Use the installed GCC toolchain for subsequent custom CUDA extensions.

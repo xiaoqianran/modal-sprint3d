@@ -7,7 +7,7 @@ with CUDA 12.8; the two FlashAttention-3 levers need sm_90 (see [Other GPUs](#ot
 
 Needs: Linux x86-64; an NVIDIA driver for CUDA 12.8 (570 or later); `conda`, `mamba` or `micromamba`;
 `git`; a C++ compiler that CUDA 12.8 supports (gcc 11 to 14); network access to conda-forge, PyPI,
-download.pytorch.org, GitHub, GitLab (Eigen) and whl.natten.org; about 30 GB of disk.
+download.pytorch.org, GitHub and GitLab (Eigen); about 30 GB of disk.
 
 ```bash
 git clone --recursive https://github.com/AlayaLab/sprint3d.git && cd sprint3d   # with third_party/ (section 3)
@@ -94,7 +94,7 @@ Pin the commits; later upstream versions are untested.
 | moge 2.0.0 | `https://github.com/microsoft/MoGe` | `07444410f1e33f402353b99d6ccd26bd31e469e8` |
 | utils3d 0.0.2 | `https://github.com/EasternJournalist/utils3d` + `env/patches/utils3d-moge2-compat.patch` | `9a4eb15e4021b67b12c460c7057d642626897ec8` |
 | flash_attn 2.8.3 (FlashAttention-2) | PyPI | `flash_attn==2.8.3` |
-| natten 0.21.0 | `https://whl.natten.org`, build for torch 2.7.0 / CUDA 12.8 | `natten==0.21.0+torch270cu128` |
+| natten 0.21.0 | GitHub release `SHI-Labs/NATTEN` v0.21.0, build for torch 2.7.0 / CUDA 12.8 | `natten-0.21.0+torch270cu128` wheel (cp310) |
 | flash_attn_3 3.0.0b1 (FlashAttention-3) | `https://github.com/Dao-AILab/flash-attention`, directory `hopper/` | tag `v2.8.3.post1` (`a8aa52b`) |
 
 ```bash
@@ -112,7 +112,7 @@ d=$(mktemp -d) && git clone https://github.com/EasternJournalist/utils3d "$d" \
   && git -C "$d" checkout 9a4eb15e4021b67b12c460c7057d642626897ec8 \
   && git -C "$d" apply "$PWD/env/patches/utils3d-moge2-compat.patch" && pip install --no-deps "$d"
 pip install --no-deps --no-build-isolation flash_attn==2.8.3
-pip install --no-deps "natten==0.21.0+torch270cu128" -f https://whl.natten.org
+pip install --no-deps "https://github.com/SHI-Labs/NATTEN/releases/download/v0.21.0/natten-0.21.0%2Btorch270cu128-cp310-cp310-linux_x86_64.whl#sha256=da3a27f942d70bb628f8623c10cd2409de657149faf3f64b383cc270fb5edf68"
 ```
 
 The measurement environment used utils3d at commit `9a4eb15` with a local compatibility patch for MoGe-2, shipped

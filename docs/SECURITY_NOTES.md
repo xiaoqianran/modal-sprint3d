@@ -21,7 +21,7 @@ What this repository loads, executes and downloads, for readers who review it be
   that purpose: `scripts/download_weights.py` (Hugging Face repositories at pinned revisions and one GitHub release
   file, sha256 checked), `eval/fetch_metric_models.py` (Hugging Face, download.pytorch.org, dl.fbaipublicfiles.com
   and pinned GitHub commits, sha256 checked) and `env/install.sh` (conda-forge and nvidia channels, PyPI,
-  download.pytorch.org, whl.natten.org, pinned GitHub commits, and Eigen from GitLab).
+  download.pytorch.org, GitHub releases and pinned GitHub commits, and Eigen from GitLab).
 * **Processes:** subprocesses are started in list form without a shell (`git` for provenance and, in
   `eval/fetch_metric_models.py`, for fetching metric-model code at pinned commits; `nvidia-smi` and a Python child
   process for the timing sampler; the project's own scripts in `experiments/run_arms.py` and the GPU smoke test).

@@ -39,7 +39,11 @@ FA2_WHEEL = (
     "flash_attn-2.8.3%2Bcu12torch2.7cxx11abiTRUE-cp311-cp311-linux_x86_64.whl"
     "#sha256=cd1a45ebfc1731a13e55ad68e0c9ad92390ddfffba306f9222be67c6d5a805af"
 )
-NATTEN_WHEEL = "natten==0.21.0+torch270cu128"
+NATTEN_WHEEL = (
+    "https://github.com/SHI-Labs/NATTEN/releases/download/v0.21.0/"
+    "natten-0.21.0%2Btorch270cu128-cp311-cp311-linux_x86_64.whl"
+    "#sha256=b3d946655dde77c616611b4a9b2f75b9cb8fa2653e6176718c5d9ec001cd6bcc"
+)
 NVDIFFRAST_WHEEL = (
     "https://github.com/PozzettiAndrea/cuda-wheels/releases/download/nvdiffrast-latest/"
     "nvdiffrast-0.4.0%2Bcu128torch2.7-cp311-cp311-manylinux_2_34_x86_64.manylinux_2_35_x86_64.whl"

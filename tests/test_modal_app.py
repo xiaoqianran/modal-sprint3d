@@ -206,7 +206,8 @@ class ModalAdapterTests(unittest.TestCase):
         self.assertEqual(m.CLOUD_PYTHON, "3.11")
         self.assertIn("torch2.7cxx11abiTRUE-cp311", m.FA2_WHEEL)
         self.assertIn("#sha256=", m.FA2_WHEEL)
-        self.assertEqual(m.NATTEN_WHEEL, "natten==0.21.0+torch270cu128")
+        self.assertIn("natten-0.21.0%2Btorch270cu128-cp311", m.NATTEN_WHEEL)
+        self.assertIn("#sha256=", m.NATTEN_WHEEL)
         self.assertIn("nvdiffrast-0.4.0%2Bcu128torch2.7-cp311", m.NVDIFFRAST_WHEEL)
         self.assertIn("#sha256=", m.NVDIFFRAST_WHEEL)
 

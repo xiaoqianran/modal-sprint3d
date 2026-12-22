@@ -90,7 +90,7 @@ patched_utils3d() {
 }
 step utils3d-9a4eb15-patched patched_utils3d
 step flash_attn-2.8.3 "$PY" -m pip install --no-deps --no-build-isolation flash_attn==2.8.3
-step natten-0.21.0   "$PY" -m pip install --no-deps "natten==0.21.0+torch270cu128" -f https://whl.natten.org
+step natten-0.21.0   "$PY" -m pip install --no-deps "https://github.com/SHI-Labs/NATTEN/releases/download/v0.21.0/natten-0.21.0%2Btorch270cu128-cp310-cp310-linux_x86_64.whl#sha256=da3a27f942d70bb628f8623c10cd2409de657149faf3f64b383cc270fb5edf68"
 
 # 3. FlashAttention-3 (Hopper only)
 if [ -z "${SKIP_FA3:-}" ]; then
