@@ -48,8 +48,17 @@ def read(path):
 def plan(args):
     batch = "geo_" + uuid.uuid4().hex[:12]
     rows = []
+    root = args.images.resolve()
+    if len({name.lower() for name in args.samples}) != len(args.samples):
+        raise ValueError("duplicate sample names")
     for image in args.samples:
-        path = args.images / (image + ".jpg")
+        # Keep generated job IDs portable and below Modal's 80-character limit.
+        if (not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,39}", image)
+                or re.fullmatch(r"(?i:CON|PRN|AUX|NUL|COM[0-9]|LPT[0-9])", image)):
+            raise ValueError(f"invalid JPG sample stem: {image!r}")
+        path = (root / (image + ".jpg")).resolve()
+        if path.parent != root:
+            raise ValueError("sample must be inside the images directory")
         digest = hashlib.sha256(path.read_bytes()).hexdigest()
         for variant in args.variants:
             quality, geometry = VARIANTS[variant]
@@ -105,6 +114,8 @@ def collect(row, volume):
     if request.get("geometry") != policy:
         raise RuntimeError("geometry policy mismatch")
     stats = receipt["stats"]
+    if "background_mode" in stats and stats["background_mode"] != row["background_mode"]:
+        raise RuntimeError("actual runtime background mode mismatch")
     if stats.get("model_quality") != row["model_quality"]:
         raise RuntimeError("actual runtime quality mismatch")
     if "glb" not in stats.get("topology", {}):
@@ -121,6 +132,13 @@ def summarize(results):
             receipt = result["receipt"]
             stats = receipt["stats"]
             topo = stats["topology"]
+            request = receipt["request"]
+            row.update(input_sha256=request["input_sha256"], seed=request["seed"],
+                       background_mode=request.get("background_mode", "auto"),
+                       actual_background_mode=stats.get("background_mode"),
+                       prepared_size=stats.get("prepared_size"), resolution=stats.get("resolution"),
+                       hr_raw_tokens=stats.get("hr_raw_tokens"), hr_tokens=stats.get("hr_tokens"),
+                       fine_support=stats.get("fine_support"), export_settings=stats.get("export_settings"))
             row.update(pipeline_wall_s=receipt.get("pipeline_wall_s"),
                        remesh_divisor=stats.get("remesh_divisor"),
                        output_faces=stats.get("output_faces"),
@@ -136,11 +154,12 @@ def summarize(results):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument("--images", type=Path, help="directory containing t016.jpg, t014.jpg and t009.jpg")
+    ap.add_argument("--images", type=Path, help="directory containing the sample JPG files")
     ap.add_argument("--output", type=Path, required=True)
     ap.add_argument("--app", default="modal-sprint3d-trial-landscape")
     ap.add_argument("--background-mode", choices=("auto", "preserve"), default="auto")
-    ap.add_argument("--samples", nargs="+", choices=("t016", "t014", "t009"), default=["t016", "t014", "t009"])
+    ap.add_argument("--samples", nargs="+", default=["t016", "t014", "t009"],
+                    help="JPG stems in --images; defaults: t016 t014 t009")
     ap.add_argument("--variants", nargs="+", choices=tuple(VARIANTS), default=list(DEFAULT_VARIANTS))
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--delivery", choices=("volume", "huggingface"), default="volume")
@@ -171,7 +190,10 @@ def main():
                 ap.error("use an isolated trial App")
             if len(set(args.samples)) != len(args.samples) or len(set(args.variants)) != len(args.variants):
                 ap.error("duplicate samples or variants")
-            manifest = plan(args)
+            try:
+                manifest = plan(args)
+            except (ValueError, OSError) as exc:
+                ap.error(str(exc))
             write(manifest_path, manifest)
             print("PLANNED", len(manifest["rows"]), flush=True)
         if not args.submit:
