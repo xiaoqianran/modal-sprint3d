@@ -371,6 +371,19 @@ restored file hashes matched. A smaller Windows fixture (12.84 MB compressed)
 showed no improvement: 0.359 s vs 0.329 s. Neither is a Modal GPU startup or
 inference measurement.
 
+A subsequent Modal CPU-only run (ap-HssTRsORVIavyxrO0ts4H7, 2 vCPU,
+1 GiB, Python 3.12) used a temporary Volume holding a 35,954,085-byte synthetic
+archive (175,521,751 bytes expanded, 579 files). With four measured restores
+per implementation after warm-ups, median old/new restore was 1.366586 s /
+1.368537 s: no meaningful wall-clock improvement in the cloud. Every file
+matched its original SHA-256 on every restore; wrong SHA and a late unsafe
+unselected member were both rejected without installing any cache. The App
+was stopped, the Volume contents were recovered and verified before deleting
+it, and no GPU was requested. This is an algorithmic removal of redundant
+decompression, not a demonstrated production latency improvement. No GPU
+trial was possible because the checked Modal workspaces did not contain the
+required existing Sprint3D weight release.
+
 The older RTX PRO 6000 results above do not establish seed coverage for the
 current source. At this revision the default L40S profile has no published
 native-wheel lock; PRO 6000 selects two published native wheels, but its
