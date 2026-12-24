@@ -566,11 +566,10 @@ def unpack_kernel_seed(archive: Path, target: Path, expected_sha: str, names=CAC
     with TemporaryDirectory(dir=target) as tmp:
         stage = Path(tmp)
         try:
-            with tarfile.open(archive, "r:gz") as f:
-                members = []
+            def selected_members(entries):
                 expanded = 0
                 seen = set()
-                for member in f:
+                for member in entries:
                     path = PurePosixPath(member.name)
                     if (path.is_absolute() or not path.parts or ".." in path.parts
                             or path.parts[0] not in CACHE_NAMES or not (member.isfile() or member.isdir())):
@@ -582,8 +581,11 @@ def unpack_kernel_seed(archive: Path, target: Path, expected_sha: str, names=CAC
                     if len(seen) > 50_000 or expanded > 1024**3:
                         raise RuntimeError("kernel seed expansion exceeds limits")
                     if path.parts[0] in names:
-                        members.append(member)
-                f.extractall(stage, members=members, filter="data")
+                        yield member
+
+            # Validate and extract in archive order: collecting members first rewinds gzip.
+            with tarfile.open(archive, "r:gz") as f:
+                f.extractall(stage, members=selected_members(f), filter="data")
             for name in names:
                 source = stage / name
                 if not source.exists() or (target / name).exists():

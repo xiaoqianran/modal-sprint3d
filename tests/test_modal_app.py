@@ -1,6 +1,7 @@
 """CPU-only tests for the Modal adapter. No torch or CUDA needed."""
 import json
 import hashlib
+import gzip
 import tarfile
 import zlib
 import csv
@@ -74,6 +75,40 @@ class ModalAdapterTests(unittest.TestCase):
                 f.add(source / "flexgemm-autotune.json", arcname="../escape")
             with self.assertRaisesRegex(RuntimeError, "unsafe"):
                 m.unpack_kernel_seed(archive, root / "new", m.sha256_file(archive))
+
+    def test_restore_selected_cache_without_rewinding_gzip(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            archive = root / "seed.tar.gz"
+            with tarfile.open(archive, "w:gz") as writer:
+                for name in ("sprint3d-triton/first", "sprint3d-cuda/skip", "sprint3d-triton/last"):
+                    payload = (name.encode() + b" ") * 4096
+                    info = tarfile.TarInfo(name)
+                    info.size = len(payload)
+                    writer.addfile(info, io.BytesIO(payload))
+            seek = gzip.GzipFile.seek
+            def forward_only(stream, offset, whence=0):
+                if whence == 0:
+                    self.assertGreaterEqual(offset, stream.tell(), "cache restore rewound gzip")
+                return seek(stream, offset, whence)
+            dest = root / "out"
+            with patch.object(gzip.GzipFile, "seek", forward_only):
+                m.unpack_kernel_seed(archive, dest, m.sha256_file(archive), ("sprint3d-triton",))
+            self.assertFalse((dest / "sprint3d-cuda").exists())
+            for name in ("sprint3d-triton/first", "sprint3d-triton/last"):
+                self.assertEqual((dest / name).read_bytes(), (name.encode() + b" ") * 4096)
+
+    def test_late_invalid_skipped_member_leaves_no_installed_cache(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            archive = root / "seed.tar.gz"
+            with tarfile.open(archive, "w:gz") as writer:
+                writer.addfile(tarfile.TarInfo("sprint3d-triton/first"))
+                writer.addfile(tarfile.TarInfo("sprint3d-cuda/../../escape"))
+            dest = root / "out"
+            with self.assertRaisesRegex(RuntimeError, "unsafe"):
+                m.unpack_kernel_seed(archive, dest, m.sha256_file(archive), ("sprint3d-triton",))
+            self.assertEqual(list(dest.iterdir()), [])
 
     def test_kernel_cache_key(self):
         key = w.kernel_cache_key()
