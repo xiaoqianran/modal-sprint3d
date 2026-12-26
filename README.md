@@ -155,3 +155,25 @@ Tencent or the authors of Pixal3D.
   primaryClass  = {cs.CV}
 }
 ```
+
+### Experimental masked scene assembly
+
+The optional `scripts/infer_scene.py` CLI assembles separately generated objects in a shared camera frame using manually labeled masks. It does not alter the normal single-image inference path. Each mask must be grayscale, nonempty, and match the input image dimensions. Manifest paths are relative to the manifest file.
+
+```json
+{"image":"scene.jpg","parts":[{"id":"object","mask":"object.png"}]}
+```
+
+Validate the inputs without loading models or using a GPU:
+
+```bash
+python scripts/infer_scene.py --manifest scene.json --validate-only
+```
+
+Generate in the normal GPU inference environment:
+
+```bash
+python scripts/infer_scene.py --manifest scene.json --output scene.glb --offline
+```
+
+The CPU tests cover projection, depth alignment, GLB assembly, input validation, and preservation of an existing output on failure. Real CUDA rasterization, model quality, and multi-object alignment still require GPU acceptance; the CLI is experimental and not a production deployment endpoint.
