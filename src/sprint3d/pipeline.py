@@ -459,6 +459,7 @@ class Sprint3D:
         resolution = int(meta["actual_resolution"])
         stats["hr_tokens"] = int(hr_coords.shape[0])
         stats["resolution"] = resolution
+        stats["fine_support"] = meta  # actual selection, including cap outcome at the floor
         del lr_slat
         executor.empty_cache()
 

@@ -116,3 +116,28 @@ from 8833 to 76. Ego Lite white-model screenshots show fewer fragments, but
 some occluded surfaces remain missing. Treat it as a quality-priority option,
 not a guarantee of complete scene geometry.
 
+### Reproduce the shape comparison without confusing it with input coverage
+
+The November t016 comparison used `auto` preprocessing (390¡Á390). The full-grid
+student and shape-teacher arms both actually used resolution 1536. The student
+already decoded 22,351 connected components before remeshing; the shape teacher
+decoded 159. Their final GLBs had 8,833 vs 76 components. These measurements are
+not a blind quality score. In a separate student object comparison on the same
+input, `preserve` yielded a 1126¡Á1126 frame and 31,441 fine tokens vs 17,273
+with `auto`; both used 1536. That pair does not measure teacher benefit.
+
+For a held-out comparison put the new JPGs in a single directory, then plan
+without starting any cloud jobs:
+
+```sh
+python scripts/benchmark_landscape_geometry.py --images INPUTS --output PLAN --samples courtyard-01 rail-02 --variants full_1m shape_teacher --background-mode preserve
+```
+
+Hold input, seed, preprocessing, mesh route and export settings fixed. Compare
+white models at the same angles first, then PBR and depth/silhouette where
+references exist. Use a flat PBR render and a camera move separately if the
+complaint is a screen-space trail. The summary records input and preprocessing
+identity, actual resolution, raw/selected token counts and export settings.
+New receipts also carry the requested grid, token cap and whether it was
+satisfied at the floor. Old receipts leave this record null rather than
+inferring a runtime budget from today's configuration.

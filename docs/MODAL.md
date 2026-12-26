@@ -356,6 +356,44 @@ Seed coverage is limited to tested inputs; new shapes may still tune.
 Cache seed refresh is an explicit experimental operation, not an automatic
 production task.
 
+### Kernel seed restore: CPU-only check (2026-12-24)
+
+The restore verifies the compressed archive SHA-256 before extraction, then
+validates all members while extracting selected entries into a private staging
+directory. This avoids rewinding and decompressing the gzip a second time; a bad
+entry late in the archive still prevents installation of any staged cache.
+
+Against `795fb69`, PC2 WSL/Linux Python 3.12 restored the same synthetic seed
+(289 files, 37,325,136 compressed bytes / 182,452,226 expanded bytes) in
+0.224 s vs 0.358 s median, including checksum and installation. After one
+warm-up per version, four measured runs per version were interleaved; all
+restored file hashes matched. A smaller Windows fixture (12.84 MB compressed)
+showed no improvement: 0.359 s vs 0.329 s. Neither is a Modal GPU startup or
+inference measurement.
+
+A subsequent Modal CPU-only run (ap-HssTRsORVIavyxrO0ts4H7, 2 vCPU,
+1 GiB, Python 3.12) used a temporary Volume holding a 35,954,085-byte synthetic
+archive (175,521,751 bytes expanded, 579 files). With four measured restores
+per implementation after warm-ups, median old/new restore was 1.366586 s /
+1.368537 s: no meaningful wall-clock improvement in the cloud. Every file
+matched its original SHA-256 on every restore; wrong SHA and a late unsafe
+unselected member were both rejected without installing any cache. The App
+was stopped, the Volume contents were recovered and verified before deleting
+it, and no GPU was requested. This is an algorithmic removal of redundant
+decompression, not a demonstrated production latency improvement. No GPU
+trial was possible because the checked Modal workspaces did not contain the
+required existing Sprint3D weight release.
+
+The older RTX PRO 6000 results above do not establish seed coverage for the
+current source. At this revision the default L40S profile has no published
+native-wheel lock; PRO 6000 selects two published native wheels, but its
+kernel fingerprint no longer matches the published seed. Neither selects a
+prebuilt kernel seed by default. To inspect a specific checkout and profile
+without starting Modal, set `SPRINT3D_GPU_PROFILE` to `l40s` or `pro6000` and
+run `python -c "import modal_wheels as w, modal_app as m; print(w.GPU_PROFILE, len(w.published_urls()), w.kernel_cache_key(), m.selected_kernel_seed())"`.
+Do not rebind an old archive to the new key; capture and validate a matching
+seed in a separate trial first.
+
 ### Integrated adapter regression
 
 App: https://modal.com/apps/huaianer/main/ap-rnrHFW94xXz1skrt9z93SN

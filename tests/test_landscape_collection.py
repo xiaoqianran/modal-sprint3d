@@ -65,3 +65,47 @@ def test_transient_empty_receipt_is_retried_after_call_completes():
         result = collect(row, volume)
         assert result["status"] == "pending"
         assert "JSONDecodeError" in result["error"]
+
+def test_summary_observations_do_not_guess_missing_legacy_limits():
+    from benchmark_landscape_geometry import summarize
+    row, receipt = row_and_receipt()
+    stats = receipt["stats"]
+    stats.update(prepared_size=[390, 390], background_mode="auto", resolution=1536,
+                 hr_raw_tokens=394865, hr_tokens=17273)
+    data = {row["job_id"]: dict(row, status="succeeded", receipt=receipt)}
+    summary, = summarize(data)
+    assert (summary["input_sha256"], summary["seed"], summary["background_mode"],
+            summary["prepared_size"], summary["resolution"], summary["hr_raw_tokens"],
+            summary["hr_tokens"]) == ("a"*64, 0, "auto", [390, 390], 1536, 394865, 17273)
+    assert summary["fine_support"] is None  # an old receipt cannot prove the configured limit
+    stats["fine_support"] = dict(requested_resolution=1536, actual_resolution=1024,
+                                 max_num_tokens=49152, n_tokens=50000, cap_satisfied=False)
+    stats.update(resolution=1024, hr_tokens=50000)
+    summary, = summarize(data)
+    assert summary["fine_support"] == stats["fine_support"]
+
+
+def test_collect_fails_closed_if_observed_background_differs_from_requested():
+    import pytest
+    row, receipt = row_and_receipt()
+    receipt["stats"]["background_mode"] = "preserve"
+    volume = Mock()
+    volume.read_file.return_value = [json.dumps(receipt).encode()]
+    with pytest.raises(RuntimeError, match="actual runtime background"):
+        collect(row, volume)
+
+
+def test_plan_accepts_held_out_jpg_and_rejects_unsafe_or_duplicate_names(tmp_path):
+    import pytest
+    from types import SimpleNamespace
+    from benchmark_landscape_geometry import plan
+    args = SimpleNamespace(images=tmp_path, samples=["heldout-01"], variants=["full_1m"],
+                           seed=3, background_mode="preserve", app="trial", delivery="volume")
+    (tmp_path / "heldout-01.jpg").write_bytes(b"fixture")
+    row, = plan(args)["rows"]
+    assert row["sample"] == "heldout-01" and row["input_sha256"] and row["seed"] == 3
+    for names in (["../t016"], [r"D:\\outside"], ["x/y"], ["x.."], ["a"*48],
+                  ["heldout-01", "HELDOUT-01"], ["CON"]):
+        args.samples = names
+        with pytest.raises(ValueError):
+            plan(args)
