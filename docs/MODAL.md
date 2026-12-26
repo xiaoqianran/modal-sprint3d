@@ -514,16 +514,19 @@ PowerShell (from the repository root):
 
 ```powershell
 uv venv --python 3.12 .venv
-uv pip install --python .venv\Scripts\python.exe -r requirements-modal.txt
+uv pip install --no-config --python .venv\Scripts\python.exe --upgrade-package modal-benchmark -r requirements-modal.txt
 .venv\Scripts\python.exe -m modal --version
 .venv\Scripts\python.exe -m unittest discover -s tests -p test_modal_app.py
 ```
 
 The Python 3.12 client is separate from the upstream Python 3.10 package;
 do not install the full Sprint3D package on Windows. No GPU is needed locally.
-The local SDK also pins modal-benchmark 1.5.1 for shared tooling; the existing
-prepare_weights pipeline still uses the pinned upstream downloader and SHA-256
-manifest. Do not install modal-benchmark into the Python 3.10 GPU image.
+The local SDK uses the latest compatible official PyPI modal-benchmark release
+(>=1.5.2,<2) for shared tooling (the requirements file selects the official
+index). The install command above also upgrades an
+existing local SDK. The prepare_weights pipeline still uses the pinned upstream
+downloader and SHA-256 manifest; do not install modal-benchmark into the Python
+3.10 GPU image.
 
 ## Prepare, smoke test, deploy
 
