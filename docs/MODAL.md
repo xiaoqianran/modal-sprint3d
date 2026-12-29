@@ -559,8 +559,8 @@ uv pip install --no-config --python .venv\Scripts\python.exe --upgrade-package m
 
 The Python 3.12 client is separate from the upstream Python 3.10 package;
 do not install the full Sprint3D package on Windows. No GPU is needed locally.
-The local SDK uses the latest compatible official PyPI modal-benchmark release (>=1.5.4,<2)
-(>=1.5.2,<2) for shared tooling (the requirements file selects the official
+The local SDK uses the latest compatible official PyPI modal-benchmark release (>=1.6.0,<2)
+for shared tooling (the requirements file selects the official
 index). The install command above also upgrades an
 existing local SDK. The prepare_weights pipeline still uses the pinned upstream
 downloader and SHA-256 manifest; do not install modal-benchmark into the Python
